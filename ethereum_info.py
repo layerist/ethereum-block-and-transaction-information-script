@@ -1,112 +1,439 @@
 #!/usr/bin/env python3
+"""
+Etherscan Wallet Analyzer v4
+
+Features:
+- Etherscan API V2 with configurable chain ID
+- globally paced requests with adaptive cooldown after rate limits
+- deterministic, ordered pagination
+- retry handling with Retry-After support and jittered exponential backoff
+- thread-local HTTP sessions for safe parallel requests
+- correct value and fee accounting for successful and failed transactions
+- resumable, duplicate-safe CSV export
+- API key from --api-key or ETHERSCAN_API_KEY
+- graceful Ctrl+C shutdown
+
+Python: 3.10+
+Dependencies: requests
+"""
+
 from __future__ import annotations
 
 import argparse
 import csv
 import logging
+import math
 import os
 import random
+import re
 import signal
 import sys
 import threading
 import time
-from collections import deque
-from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation, ROUND_DOWN, getcontext
-from functools import lru_cache
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Set
+from typing import Any, Iterable, Mapping, Sequence
 
 import requests
 from requests.adapters import HTTPAdapter
-from urllib3.util.retry import Retry
-import re
-
-# ============================================================
-# Precision
-# ============================================================
 
 getcontext().prec = 50
 
-# ============================================================
-# Config
-# ============================================================
-
-@dataclass(frozen=True)
-class Config:
-    BASE_URL: str = "https://api.etherscan.io/api"
-
-    WEI_TO_ETH: Decimal = Decimal("1000000000000000000")
-
-    # Network
-    TIMEOUT_CONNECT: int = 5
-    TIMEOUT_READ: int = 20
-
-    # Retry
-    MAX_RETRIES: int = 10
-    BACKOFF_BASE: float = 1.5
-    BACKOFF_MAX: float = 30.0
-    JITTER: float = 0.25
-
-    # Etherscan free tier safe rate
-    REQUESTS_PER_SECOND: float = 4.8
-
-    # Transactions
-    PAGE_SIZE: int = 100
-    MAX_WORKERS: int = min(12, (os.cpu_count() or 4) * 2)
-    MAX_EMPTY_PAGES: int = 2
-
-    # HTTP Pool
-    HTTP_POOL_CONNECTIONS: int = 32
-    HTTP_POOL_MAXSIZE: int = 32
-
-    # CSV
-    CSV_BUFFER_SIZE: int = 1024 * 1024
-
-    CSV_FIELDS = (
-        "hash",
-        "blockNumber",
-        "timeStamp",
-        "from",
-        "to",
-        "value_eth",
-        "gas",
-        "gasPrice",
-        "gasUsed",
-        "txreceipt_status",
-        "isError",
-        "confirmations",
-    )
-
-
-# ============================================================
-# Regex
-# ============================================================
-
+LOG = logging.getLogger("etherscan_wallet_analyzer")
 ADDRESS_RE = re.compile(r"^0x[a-fA-F0-9]{40}$")
+TX_HASH_RE = re.compile(r"^0x[a-fA-F0-9]{64}$")
+WEI_PER_ETH = Decimal("1000000000000000000")
+GWEI_PER_ETH = Decimal("1000000000")
+
+CSV_FIELDS = (
+    "hash",
+    "blockNumber",
+    "timeStamp",
+    "from",
+    "to",
+    "value_eth",
+    "gas",
+    "gasPrice",
+    "gasUsed",
+    "fee_eth",
+    "txreceipt_status",
+    "isError",
+    "confirmations",
+)
 
 
-# ============================================================
-# Exceptions
-# ============================================================
+class AppError(RuntimeError):
+    """Base application error."""
 
-class APIError(RuntimeError):
-    pass
+
+class APIError(AppError):
+    """Etherscan returned an API-level error."""
 
 
 class RateLimitError(APIError):
-    pass
+    """Etherscan rate limit was reached."""
 
 
-class ValidationError(ValueError):
-    pass
+class ValidationError(AppError):
+    """Invalid user input or configuration."""
 
 
-# ============================================================
-# Utility
-# ============================================================
+@dataclass(frozen=True, slots=True)
+class Settings:
+    base_url: str = "https://api.etherscan.io/v2/api"
+    chain_id: str = "1"
+    connect_timeout: float = 5.0
+    read_timeout: float = 25.0
+    max_retries: int = 7
+    backoff_base: float = 1.0
+    backoff_max: float = 30.0
+    jitter: float = 0.25
+    requests_per_second: float = 2.8
+    page_size: int = 1000
+    workers: int = 3
+    pool_size: int = 8
+
+    def validate(self) -> None:
+        if not self.base_url.startswith("https://"):
+            raise ValidationError("base_url must use HTTPS")
+        if not self.chain_id.isdigit() or int(self.chain_id) <= 0:
+            raise ValidationError("chain_id must be a positive integer")
+        if self.connect_timeout <= 0 or self.read_timeout <= 0:
+            raise ValidationError("timeouts must be positive")
+        if self.max_retries < 1:
+            raise ValidationError("max_retries must be at least 1")
+        if not 0 < self.requests_per_second <= 30:
+            raise ValidationError("requests_per_second must be in (0, 30]")
+        if not 1 <= self.page_size <= 1000:
+            raise ValidationError("page_size must be in [1, 1000]")
+        if not 1 <= self.workers <= 32:
+            raise ValidationError("workers must be in [1, 32]")
+
+
+@dataclass(frozen=True, slots=True)
+class TxStats:
+    total_received: Decimal = Decimal(0)
+    total_sent: Decimal = Decimal(0)
+    total_fees: Decimal = Decimal(0)
+    successful: int = 0
+    failed: int = 0
+
+
+class StopController:
+    def __init__(self) -> None:
+        self.event = threading.Event()
+
+    def request_stop(self, *_: object) -> None:
+        if not self.event.is_set():
+            LOG.warning("Interrupt received; stopping after active requests...")
+            self.event.set()
+        else:
+            raise KeyboardInterrupt
+
+    def raise_if_set(self) -> None:
+        if self.event.is_set():
+            raise KeyboardInterrupt
+
+
+class Pacer:
+    """Thread-safe minimum-interval request pacer.
+
+    Unlike a bursty token bucket, this does not send an initial burst, which is
+    safer for APIs enforcing a strict calls-per-second window.
+    """
+
+    def __init__(self, requests_per_second: float) -> None:
+        self._base_interval = 1.0 / requests_per_second
+        self._extra_delay = 0.0
+        self._next_allowed = 0.0
+        self._lock = threading.Lock()
+
+    def acquire(self, stop: StopController) -> None:
+        while True:
+            stop.raise_if_set()
+            with self._lock:
+                now = time.monotonic()
+                wait_for = self._next_allowed - now
+                if wait_for <= 0:
+                    interval = self._base_interval + self._extra_delay
+                    self._next_allowed = now + interval
+                    return
+            stop.event.wait(min(wait_for, 0.25))
+
+    def penalize(self) -> None:
+        with self._lock:
+            self._extra_delay = min(
+                max(self._extra_delay * 1.75, 0.25),
+                5.0,
+            )
+
+    def reward(self) -> None:
+        with self._lock:
+            self._extra_delay *= 0.85
+            if self._extra_delay < 0.01:
+                self._extra_delay = 0.0
+
+
+class EtherscanClient:
+    def __init__(
+        self,
+        api_key: str,
+        settings: Settings,
+        stop: StopController,
+    ) -> None:
+        api_key = api_key.strip()
+        if len(api_key) < 10:
+            raise ValidationError("API key is missing or looks invalid")
+
+        settings.validate()
+        self.api_key = api_key
+        self.settings = settings
+        self.stop = stop
+        self.pacer = Pacer(settings.requests_per_second)
+        self._local = threading.local()
+        self._sessions: list[requests.Session] = []
+        self._sessions_lock = threading.Lock()
+
+    def __enter__(self) -> "EtherscanClient":
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self.close()
+
+    def _session(self) -> requests.Session:
+        session = getattr(self._local, "session", None)
+        if session is not None:
+            return session
+
+        session = requests.Session()
+        adapter = HTTPAdapter(
+            pool_connections=self.settings.pool_size,
+            pool_maxsize=self.settings.pool_size,
+            max_retries=0,
+            pool_block=True,
+        )
+        session.mount("https://", adapter)
+        session.headers.update(
+            {
+                "User-Agent": "Etherscan-Wallet-Analyzer/4.0",
+                "Accept": "application/json",
+            }
+        )
+        self._local.session = session
+        with self._sessions_lock:
+            self._sessions.append(session)
+        return session
+
+    def close(self) -> None:
+        with self._sessions_lock:
+            sessions, self._sessions = self._sessions, []
+        for session in sessions:
+            session.close()
+
+    def _sleep_backoff(self, attempt: int, retry_after: float | None = None) -> None:
+        if retry_after is None:
+            base = min(
+                self.settings.backoff_base * (2**attempt),
+                self.settings.backoff_max,
+            )
+            factor = random.uniform(1.0 - self.settings.jitter, 1.0 + self.settings.jitter)
+            delay = base * factor
+        else:
+            delay = min(max(retry_after, 0.0), self.settings.backoff_max)
+
+        LOG.debug("Retrying in %.2f seconds", delay)
+        if self.stop.event.wait(delay):
+            raise KeyboardInterrupt
+
+    @staticmethod
+    def _retry_after(response: requests.Response) -> float | None:
+        raw = response.headers.get("Retry-After")
+        if not raw:
+            return None
+        try:
+            return float(raw)
+        except ValueError:
+            return None
+
+    @staticmethod
+    def _is_no_transactions(result: Any, message: str) -> bool:
+        text = f"{message} {result}".lower()
+        return "no transactions found" in text or result == []
+
+    @staticmethod
+    def _is_rate_limit(result: Any, message: str) -> bool:
+        text = f"{message} {result}".lower()
+        return "rate limit" in text or "max calls per sec" in text
+
+    def request(self, params: Mapping[str, Any]) -> dict[str, Any]:
+        query = {
+            **params,
+            "chainid": self.settings.chain_id,
+            "apikey": self.api_key,
+        }
+        last_error: BaseException | None = None
+
+        for attempt in range(self.settings.max_retries):
+            self.stop.raise_if_set()
+            response: requests.Response | None = None
+            try:
+                self.pacer.acquire(self.stop)
+                response = self._session().get(
+                    self.settings.base_url,
+                    params=query,
+                    timeout=(
+                        self.settings.connect_timeout,
+                        self.settings.read_timeout,
+                    ),
+                )
+
+                if response.status_code == 429:
+                    raise RateLimitError("HTTP 429 Too Many Requests")
+                if 500 <= response.status_code <= 599:
+                    raise APIError(f"Etherscan HTTP {response.status_code}")
+                response.raise_for_status()
+
+                try:
+                    data = response.json()
+                except ValueError as exc:
+                    preview = response.text[:200].replace("\n", " ")
+                    raise APIError(f"Invalid JSON response: {preview!r}") from exc
+
+                if not isinstance(data, dict):
+                    raise APIError("Etherscan response is not a JSON object")
+
+                status = str(data.get("status", ""))
+                message = str(data.get("message", ""))
+                result = data.get("result")
+
+                if status == "0":
+                    if self._is_no_transactions(result, message):
+                        self.pacer.reward()
+                        return {**data, "result": []}
+                    if self._is_rate_limit(result, message):
+                        raise RateLimitError(str(result or message))
+                    raise APIError(f"Etherscan API error: {result or message or 'unknown error'}")
+
+                self.pacer.reward()
+                return data
+
+            except KeyboardInterrupt:
+                raise
+            except RateLimitError as exc:
+                last_error = exc
+                self.pacer.penalize()
+                retry_after = self._retry_after(response) if response is not None else None
+                LOG.warning(
+                    "Rate limited (attempt %d/%d): %s",
+                    attempt + 1,
+                    self.settings.max_retries,
+                    exc,
+                )
+                if attempt + 1 < self.settings.max_retries:
+                    self._sleep_backoff(attempt, retry_after)
+            except (requests.RequestException, APIError) as exc:
+                last_error = exc
+                LOG.warning(
+                    "Request failed (attempt %d/%d): %s",
+                    attempt + 1,
+                    self.settings.max_retries,
+                    exc,
+                )
+                if attempt + 1 < self.settings.max_retries:
+                    self._sleep_backoff(attempt)
+
+        raise APIError(f"Request failed after {self.settings.max_retries} attempts: {last_error}")
+
+    def get_balance(self, address: str) -> Decimal:
+        data = self.request(
+            {
+                "module": "account",
+                "action": "balance",
+                "address": address,
+                "tag": "latest",
+            }
+        )
+        return wei_to_eth(data.get("result"))
+
+    def get_eth_price(self) -> Decimal:
+        data = self.request({"module": "stats", "action": "ethprice"})
+        result = data.get("result")
+        if not isinstance(result, dict):
+            raise APIError("Unexpected ETH price response")
+        return safe_decimal(result.get("ethusd"))
+
+    def fetch_transaction_page(
+        self,
+        address: str,
+        page: int,
+        offset: int,
+    ) -> list[dict[str, Any]]:
+        data = self.request(
+            {
+                "module": "account",
+                "action": "txlist",
+                "address": address,
+                "startblock": 0,
+                "endblock": 99_999_999,
+                "page": page,
+                "offset": offset,
+                "sort": "desc",
+            }
+        )
+        result = data.get("result", [])
+        if not isinstance(result, list):
+            raise APIError(f"Unexpected transaction list for page {page}")
+        return [tx for tx in result if isinstance(tx, dict)]
+
+    def get_transactions(self, address: str, limit: int) -> list[dict[str, Any]]:
+        if limit <= 0:
+            return []
+
+        page_size = min(self.settings.page_size, limit)
+        page_count = math.ceil(limit / page_size)
+        pages: dict[int, list[dict[str, Any]]] = {}
+
+        # Parallel requests are useful for larger exports, while collecting by
+        # page number preserves Etherscan's descending transaction order.
+        from concurrent.futures import ThreadPoolExecutor, as_completed
+
+        workers = min(self.settings.workers, page_count)
+        with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="etherscan") as executor:
+            future_to_page = {
+                executor.submit(self.fetch_transaction_page, address, page, page_size): page
+                for page in range(1, page_count + 1)
+            }
+            try:
+                for future in as_completed(future_to_page):
+                    self.stop.raise_if_set()
+                    page = future_to_page[future]
+                    pages[page] = future.result()
+                    LOG.debug("Fetched page %d: %d transactions", page, len(pages[page]))
+            except BaseException:
+                for future in future_to_page:
+                    future.cancel()
+                raise
+
+        ordered: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        for page in range(1, page_count + 1):
+            batch = pages.get(page, [])
+            if not batch:
+                break
+            for tx in batch:
+                tx_hash = str(tx.get("hash", "")).lower()
+                if not TX_HASH_RE.fullmatch(tx_hash) or tx_hash in seen:
+                    continue
+                seen.add(tx_hash)
+                ordered.append(tx)
+                if len(ordered) >= limit:
+                    return ordered
+            if len(batch) < page_size:
+                break
+        return ordered
+
 
 def safe_decimal(value: Any) -> Decimal:
     try:
@@ -116,766 +443,278 @@ def safe_decimal(value: Any) -> Decimal:
 
 
 def wei_to_eth(value: Any) -> Decimal:
-    return safe_decimal(value) / Config.WEI_TO_ETH
+    return safe_decimal(value) / WEI_PER_ETH
+
+
+def format_decimal(value: Decimal, places: int = 8) -> str:
+    quantum = Decimal(1).scaleb(-places)
+    return format(value.quantize(quantum, rounding=ROUND_DOWN), "f")
 
 
 def iso_utc(timestamp: Any) -> str:
     try:
-        return datetime.fromtimestamp(
-            int(timestamp),
-            tz=timezone.utc
-        ).isoformat()
-    except Exception:
+        return datetime.fromtimestamp(int(timestamp), tz=timezone.utc).isoformat()
+    except (TypeError, ValueError, OverflowError, OSError):
         return ""
 
 
 def validate_address(address: str) -> str:
-    address = address.strip()
+    normalized = address.strip()
+    if not ADDRESS_RE.fullmatch(normalized):
+        raise ValidationError(f"Invalid EVM address: {address!r}")
+    return normalized.lower()
 
-    if not ADDRESS_RE.fullmatch(address):
-        raise ValidationError(f"Invalid Ethereum address: {address}")
 
-    return address.lower()
+def transaction_succeeded(tx: Mapping[str, Any]) -> bool:
+    # Modern txlist responses normally include both fields. Treat an explicit
+    # failure in either one as failed; absent receipt status remains compatible
+    # with old transactions.
+    return str(tx.get("isError", "0")) != "1" and str(tx.get("txreceipt_status", "1")) != "0"
 
 
-def quantize_eth(value: Decimal) -> Decimal:
-    return value.quantize(
-        Decimal("0.00000001"),
-        rounding=ROUND_DOWN
-    )
+def transaction_fee_eth(tx: Mapping[str, Any]) -> Decimal:
+    return wei_to_eth(safe_decimal(tx.get("gasUsed")) * safe_decimal(tx.get("gasPrice")))
 
 
-def exponential_backoff(attempt: int) -> float:
-    delay = min(
-        Config.BACKOFF_BASE * (2 ** attempt),
-        Config.BACKOFF_MAX,
-    )
-
-    jitter = random.uniform(
-        1.0 - Config.JITTER,
-        1.0 + Config.JITTER,
-    )
-
-    return delay * jitter
-
-
-# ============================================================
-# Thread-safe token bucket limiter
-# ============================================================
-
-class RateLimiter:
-    """
-    Accurate token bucket rate limiter.
-    """
-
-    def __init__(self, rate_per_sec: float):
-        self.capacity = rate_per_sec
-        self.tokens = rate_per_sec
-        self.rate = rate_per_sec
-
-        self.updated = time.monotonic()
-        self.lock = threading.Lock()
-
-    def acquire(self) -> None:
-        while True:
-            with self.lock:
-                now = time.monotonic()
-                elapsed = now - self.updated
-
-                self.tokens = min(
-                    self.capacity,
-                    self.tokens + elapsed * self.rate
-                )
-
-                self.updated = now
-
-                if self.tokens >= 1:
-                    self.tokens -= 1
-                    return
-
-            time.sleep(0.005)
-
-
-# ============================================================
-# Etherscan Client
-# ============================================================
-
-class EtherscanClient:
-    def __init__(self, api_key: str):
-        api_key = api_key.strip()
-
-        if len(api_key) < 10:
-            raise ValidationError("Invalid API key")
-
-        self.api_key = api_key
-        self.rate_limiter = RateLimiter(Config.REQUESTS_PER_SECOND)
-
-        self.session = requests.Session()
-
-        retry = Retry(
-            total=0,
-            connect=0,
-            read=0,
-            redirect=0,
-            backoff_factor=0,
-        )
-
-        adapter = HTTPAdapter(
-            pool_connections=Config.HTTP_POOL_CONNECTIONS,
-            pool_maxsize=Config.HTTP_POOL_MAXSIZE,
-            max_retries=retry,
-        )
-
-        self.session.mount("https://", adapter)
-
-        self.session.headers.update({
-            "User-Agent": "Advanced-Etherscan-Client/3.0",
-            "Accept": "application/json",
-            "Connection": "keep-alive",
-        })
-
-    # --------------------------------------------------------
-
-    def close(self) -> None:
-        self.session.close()
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *_) -> None:
-        self.close()
-
-    # --------------------------------------------------------
-    # Core request
-    # --------------------------------------------------------
-
-    def _request(self, params: Dict[str, Any]) -> Dict[str, Any]:
-        final_params = dict(params)
-        final_params["apikey"] = self.api_key
-
-        last_error: Optional[Exception] = None
-
-        for attempt in range(Config.MAX_RETRIES):
-            try:
-                self.rate_limiter.acquire()
-
-                response = self.session.get(
-                    Config.BASE_URL,
-                    params=final_params,
-                    timeout=(
-                        Config.TIMEOUT_CONNECT,
-                        Config.TIMEOUT_READ,
-                    ),
-                )
-
-                status_code = response.status_code
-
-                if status_code == 429:
-                    raise RateLimitError("HTTP 429")
-
-                if status_code >= 500:
-                    raise APIError(f"HTTP {status_code}")
-
-                response.raise_for_status()
-
-                data = response.json()
-
-                if not isinstance(data, dict):
-                    raise APIError("Invalid JSON response")
-
-                status = str(data.get("status", ""))
-                message = str(data.get("message", "")).lower()
-                result = data.get("result")
-
-                # Etherscan weird behavior handling
-                if status == "0":
-                    if isinstance(result, str):
-                        result_lower = result.lower()
-
-                        if "rate limit" in result_lower:
-                            raise RateLimitError(result)
-
-                        if "no transactions found" in result_lower:
-                            return {"result": []}
-
-                    if "rate limit" in message:
-                        raise RateLimitError(message)
-
-                    if result in ("No transactions found", []):
-                        return {"result": []}
-
-                    raise APIError(
-                        f"Etherscan API error: {result}"
-                    )
-
-                return data
-
-            except (
-                requests.RequestException,
-                APIError,
-                ValueError,
-            ) as e:
-
-                last_error = e
-
-                logging.warning(
-                    "Request failed (attempt %d/%d): %s",
-                    attempt + 1,
-                    Config.MAX_RETRIES,
-                    e,
-                )
-
-                if attempt + 1 >= Config.MAX_RETRIES:
-                    break
-
-                time.sleep(exponential_backoff(attempt))
-
-        raise APIError(
-            f"Max retries exceeded: {last_error}"
-        )
-
-    # --------------------------------------------------------
-    # Cached methods
-    # --------------------------------------------------------
-
-    @lru_cache(maxsize=128)
-    def get_balance(self, address: str) -> Decimal:
-        data = self._request({
-            "module": "account",
-            "action": "balance",
-            "address": address,
-            "tag": "latest",
-        })
-
-        return wei_to_eth(data["result"])
-
-    @lru_cache(maxsize=8)
-    def get_eth_price(self) -> Decimal:
-        data = self._request({
-            "module": "stats",
-            "action": "ethprice",
-        })
-
-        result = data.get("result", {})
-        return safe_decimal(result.get("ethusd"))
-
-
-    @lru_cache(maxsize=1)
-    def get_gas_oracle(self) -> Dict[str, Any]:
-        try:
-            data = self._request({
-                "module": "gastracker",
-                "action": "gasoracle",
-            })
-            return data.get("result", {})
-        except Exception:
-            return {}
-
-    # --------------------------------------------------------
-    # Transactions
-    # --------------------------------------------------------
-
-    def _fetch_page(
-        self,
-        address: str,
-        page: int,
-    ) -> List[Dict[str, Any]]:
-
-        data = self._request({
-            "module": "account",
-            "action": "txlist",
-            "address": address,
-            "page": page,
-            "offset": Config.PAGE_SIZE,
-            "sort": "desc",
-        })
-
-        result = data.get("result", [])
-
-        if not isinstance(result, list):
-            return []
-
-        return result
-
-    def get_transactions(
-        self,
-        address: str,
-        limit: int,
-    ) -> List[Dict[str, Any]]:
-
-        if limit <= 0:
-            return []
-
-        results: List[Dict[str, Any]] = []
-        seen_hashes: Set[str] = set()
-
-        next_page = 1
-        empty_pages = 0
-
-        with ThreadPoolExecutor(
-            max_workers=Config.MAX_WORKERS
-        ) as executor:
-
-            futures = {}
-
-            # Initial batch
-            for _ in range(Config.MAX_WORKERS):
-                future = executor.submit(
-                    self._fetch_page,
-                    address,
-                    next_page,
-                )
-
-                futures[future] = next_page
-                next_page += 1
-
-            while futures and len(results) < limit:
-                done, _ = wait(
-                    futures,
-                    return_when=FIRST_COMPLETED,
-                )
-
-                for future in done:
-                    page = futures.pop(future)
-
-                    try:
-                        batch = future.result()
-
-                    except Exception as e:
-                        logging.error(
-                            "Page %d failed: %s",
-                            page,
-                            e,
-                        )
-                        continue
-
-                    if not batch:
-                        empty_pages += 1
-
-                        if (
-                            empty_pages >=
-                            Config.MAX_EMPTY_PAGES
-                        ):
-                            futures.clear()
-                            break
-
-                        continue
-
-                    empty_pages = 0
-
-                    for tx in batch:
-                        tx_hash = tx.get("hash")
-
-                        if (
-                            not tx_hash or
-                            tx_hash in seen_hashes
-                        ):
-                            continue
-
-                        seen_hashes.add(tx_hash)
-                        results.append(tx)
-
-                        if len(results) >= limit:
-                            break
-
-                    if len(results) >= limit:
-                        futures.clear()
-                        break
-
-                    future = executor.submit(
-                        self._fetch_page,
-                        address,
-                        next_page,
-                    )
-
-                    futures[future] = next_page
-                    next_page += 1
-
-        return results[:limit]
-
-
-# ============================================================
-# CSV
-# ============================================================
-
-def load_existing_hashes(path: Path) -> Set[str]:
-    hashes: Set[str] = set()
-
-    if not path.exists():
-        return hashes
-
-    try:
-        with path.open(
-            "r",
-            encoding="utf-8",
-            newline="",
-            buffering=Config.CSV_BUFFER_SIZE,
-        ) as f:
-
-            reader = csv.DictReader(f)
-
-            for row in reader:
-                h = row.get("hash")
-                if h:
-                    hashes.add(h)
-
-    except Exception as e:
-        logging.warning(
-            "Failed loading existing CSV hashes: %s",
-            e,
-        )
-
-    return hashes
-
-
-def append_csv(
-    path: Path,
-    rows: Iterable[Dict[str, Any]],
-) -> int:
-
-    file_exists = path.exists()
-
-    existing_hashes = load_existing_hashes(path)
-
-    written = 0
-
-    with path.open(
-        "a",
-        encoding="utf-8",
-        newline="",
-        buffering=Config.CSV_BUFFER_SIZE,
-    ) as f:
-
-        writer = csv.DictWriter(
-            f,
-            fieldnames=Config.CSV_FIELDS,
-        )
-
-        if not file_exists:
-            writer.writeheader()
-
-        for tx in rows:
-            tx_hash = tx.get("hash")
-
-            if (
-                not tx_hash or
-                tx_hash in existing_hashes
-            ):
-                continue
-
-            existing_hashes.add(tx_hash)
-
-            writer.writerow({
-                "hash": tx_hash,
-                "blockNumber": tx.get("blockNumber", ""),
-                "timeStamp": iso_utc(
-                    tx.get("timeStamp")
-                ),
-                "from": tx.get("from", ""),
-                "to": tx.get("to", ""),
-                "value_eth": str(
-                    quantize_eth(
-                        wei_to_eth(tx.get("value"))
-                    )
-                ),
-                "gas": tx.get("gas", ""),
-                "gasPrice": tx.get("gasPrice", ""),
-                "gasUsed": tx.get("gasUsed", ""),
-                "txreceipt_status": tx.get(
-                    "txreceipt_status",
-                    "",
-                ),
-                "isError": tx.get("isError", ""),
-                "confirmations": tx.get(
-                    "confirmations",
-                    "",
-                ),
-            })
-
-            written += 1
-
-    return written
-
-
-# ============================================================
-# Analytics
-# ============================================================
-
-@dataclass
-class TxStats:
-    total_received: Decimal
-    total_sent: Decimal
-    total_fees: Decimal
-    successful: int
-    failed: int
-
-
-def calculate_stats(
-    txs: List[Dict[str, Any]],
-    address: str,
-) -> TxStats:
-
+def calculate_stats(txs: Sequence[Mapping[str, Any]], address: str) -> TxStats:
     address = address.lower()
-
     received = Decimal(0)
     sent = Decimal(0)
     fees = Decimal(0)
-
     successful = 0
     failed = 0
 
     for tx in txs:
-        is_error = str(tx.get("isError", "0")) == "1"
-
-        if is_error:
-            failed += 1
-        else:
+        succeeded = transaction_succeeded(tx)
+        if succeeded:
             successful += 1
+        else:
+            failed += 1
 
-        value_eth = wei_to_eth(tx.get("value"))
+        tx_from = str(tx.get("from", "")).lower()
+        tx_to = str(tx.get("to", "")).lower()
+        value = wei_to_eth(tx.get("value"))
 
-        tx_from = str(
-            tx.get("from", "")
-        ).lower()
-
-        tx_to = str(
-            tx.get("to", "")
-        ).lower()
-
-        if tx_to == address:
-            received += value_eth
-
+        # Failed transactions do not transfer value, but still consume gas.
+        if succeeded and tx_to == address:
+            received += value
         if tx_from == address:
-            sent += value_eth
+            if succeeded:
+                sent += value
+            fees += transaction_fee_eth(tx)
 
-            gas_used = safe_decimal(
-                tx.get("gasUsed")
-            )
-
-            gas_price = safe_decimal(
-                tx.get("gasPrice")
-            )
-
-            fee_wei = gas_used * gas_price
-            fees += wei_to_eth(fee_wei)
-
-    return TxStats(
-        total_received=received,
-        total_sent=sent,
-        total_fees=fees,
-        successful=successful,
-        failed=failed,
-    )
+    return TxStats(received, sent, fees, successful, failed)
 
 
-# ============================================================
-# Display
-# ============================================================
+def load_existing_hashes(path: Path) -> set[str]:
+    if not path.exists():
+        return set()
+    hashes: set[str] = set()
+    try:
+        with path.open("r", encoding="utf-8-sig", newline="") as handle:
+            for row in csv.DictReader(handle):
+                tx_hash = str(row.get("hash", "")).lower()
+                if TX_HASH_RE.fullmatch(tx_hash):
+                    hashes.add(tx_hash)
+    except (OSError, csv.Error) as exc:
+        raise AppError(f"Cannot read existing CSV {path}: {exc}") from exc
+    return hashes
+
+
+def tx_to_csv_row(tx: Mapping[str, Any]) -> dict[str, Any]:
+    return {
+        "hash": tx.get("hash", ""),
+        "blockNumber": tx.get("blockNumber", ""),
+        "timeStamp": iso_utc(tx.get("timeStamp")),
+        "from": tx.get("from", ""),
+        "to": tx.get("to", ""),
+        "value_eth": format_decimal(wei_to_eth(tx.get("value")), 18),
+        "gas": tx.get("gas", ""),
+        "gasPrice": tx.get("gasPrice", ""),
+        "gasUsed": tx.get("gasUsed", ""),
+        "fee_eth": format_decimal(transaction_fee_eth(tx), 18),
+        "txreceipt_status": tx.get("txreceipt_status", ""),
+        "isError": tx.get("isError", ""),
+        "confirmations": tx.get("confirmations", ""),
+    }
+
+
+def append_csv(path: Path, rows: Iterable[Mapping[str, Any]]) -> int:
+    path = path.expanduser().resolve()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    existing = load_existing_hashes(path)
+    needs_header = not path.exists() or path.stat().st_size == 0
+    written = 0
+
+    try:
+        with path.open("a", encoding="utf-8", newline="", buffering=1024 * 1024) as handle:
+            writer = csv.DictWriter(handle, fieldnames=CSV_FIELDS, extrasaction="ignore")
+            if needs_header:
+                writer.writeheader()
+            for tx in rows:
+                tx_hash = str(tx.get("hash", "")).lower()
+                if not TX_HASH_RE.fullmatch(tx_hash) or tx_hash in existing:
+                    continue
+                writer.writerow(tx_to_csv_row(tx))
+                existing.add(tx_hash)
+                written += 1
+            handle.flush()
+            os.fsync(handle.fileno())
+    except OSError as exc:
+        raise AppError(f"Cannot write CSV {path}: {exc}") from exc
+    return written
+
 
 def print_summary(
+    *,
     balance: Decimal,
     price: Decimal,
-    txs: List[Dict[str, Any]],
+    txs: Sequence[Mapping[str, Any]],
     stats: TxStats,
     elapsed: float,
+    chain_id: str,
 ) -> None:
-
     usd_value = balance * price
+    LOG.info("-" * 64)
+    LOG.info("Chain ID          : %s", chain_id)
+    LOG.info("Balance           : %s ETH (~$%.2f)", format_decimal(balance), usd_value)
+    LOG.info("ETH price         : $%s", format_decimal(price, 2) if price else "unavailable")
+    LOG.info("Transactions      : %d", len(txs))
+    LOG.info("Successful TXs    : %d", stats.successful)
+    LOG.info("Failed TXs        : %d", stats.failed)
+    LOG.info("Total received    : %s ETH", format_decimal(stats.total_received))
+    LOG.info("Total sent        : %s ETH", format_decimal(stats.total_sent))
+    LOG.info("Total network fees: %s ETH", format_decimal(stats.total_fees))
+    LOG.info("Execution time    : %.2fs", elapsed)
+    LOG.info("-" * 64)
 
-    logging.info("-" * 60)
 
-    logging.info(
-        "Balance          : %.8f ETH (~$%.2f)",
-        balance,
-        usd_value,
+def run(args: argparse.Namespace, stop: StopController) -> None:
+    address = validate_address(args.address)
+    api_key = (args.api_key or os.getenv("ETHERSCAN_API_KEY", "")).strip()
+    if not api_key:
+        raise ValidationError("Provide --api-key or set ETHERSCAN_API_KEY")
+
+    settings = Settings(
+        base_url=args.base_url,
+        chain_id=str(args.chain_id),
+        connect_timeout=args.connect_timeout,
+        read_timeout=args.read_timeout,
+        max_retries=args.retries,
+        requests_per_second=args.rps,
+        page_size=args.page_size,
+        workers=args.workers,
     )
-
-    logging.info(
-        "ETH Price        : $%s",
-        price,
-    )
-
-    logging.info(
-        "Transactions     : %d",
-        len(txs),
-    )
-
-    logging.info(
-        "Successful TXs   : %d",
-        stats.successful,
-    )
-
-    logging.info(
-        "Failed TXs       : %d",
-        stats.failed,
-    )
-
-    logging.info(
-        "Total Received   : %.8f ETH",
-        stats.total_received,
-    )
-
-    logging.info(
-        "Total Sent       : %.8f ETH",
-        stats.total_sent,
-    )
-
-    logging.info(
-        "Estimated Fees   : %.8f ETH",
-        stats.total_fees,
-    )
-
-    logging.info(
-        "Execution Time   : %.2fs",
-        elapsed,
-    )
-
-    logging.info("-" * 60)
-
-
-# ============================================================
-# Main Logic
-# ============================================================
-
-def run(
-    address: str,
-    api_key: str,
-    count: int,
-    csv_output: Optional[str],
-) -> None:
-
-    address = validate_address(address)
 
     started = time.perf_counter()
-
-    with EtherscanClient(api_key) as client:
-
+    with EtherscanClient(api_key, settings, stop) as client:
+        # Balance and price are independent; fetching them serially keeps the
+        # simple path predictable and costs less than one second at Free rate.
         balance = client.get_balance(address)
-
         try:
-            eth_price = client.get_eth_price()
-        except Exception:
-            eth_price = Decimal(0)
-
-        txs = client.get_transactions(
-            address=address,
-            limit=count,
-        )
-
-    elapsed = time.perf_counter() - started
+            price = client.get_eth_price()
+        except (APIError, requests.RequestException) as exc:
+            LOG.warning("ETH/USD price is unavailable: %s", exc)
+            price = Decimal(0)
+        txs = client.get_transactions(address, args.count)
 
     stats = calculate_stats(txs, address)
-
     print_summary(
         balance=balance,
-        price=eth_price,
+        price=price,
         txs=txs,
         stats=stats,
-        elapsed=elapsed,
+        elapsed=time.perf_counter() - started,
+        chain_id=settings.chain_id,
     )
 
-    if csv_output:
-        csv_path = Path(csv_output)
-
-        written = append_csv(
-            csv_path,
-            txs,
-        )
-
-        logging.info(
-            "CSV updated: +%d new rows -> %s",
-            written,
-            csv_path,
-        )
+    if args.csv:
+        path = Path(args.csv)
+        written = append_csv(path, txs)
+        LOG.info("CSV updated: +%d new rows -> %s", written, path.expanduser().resolve())
 
 
-# ============================================================
-# CLI
-# ============================================================
+def positive_int(value: str) -> int:
+    try:
+        number = int(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("must be an integer") from exc
+    if number <= 0:
+        raise argparse.ArgumentTypeError("must be greater than zero")
+    return number
+
+
+def positive_float(value: str) -> float:
+    try:
+        number = float(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("must be a number") from exc
+    if number <= 0:
+        raise argparse.ArgumentTypeError("must be greater than zero")
+    return number
+
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Advanced multithreaded Etherscan client",
+        description="Analyze an EVM wallet through Etherscan API V2",
+        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
-
+    parser.add_argument("address", help="EVM wallet address")
     parser.add_argument(
-        "address",
-        help="Ethereum address",
+        "--api-key",
+        help="Etherscan API key (prefer ETHERSCAN_API_KEY environment variable)",
     )
-
-    parser.add_argument(
-        "apikey",
-        help="Etherscan API key",
-    )
-
-    parser.add_argument(
-        "--count",
-        type=int,
-        default=100,
-        help="Number of transactions to fetch",
-    )
-
-    parser.add_argument(
-        "--csv",
-        help="CSV output file",
-    )
-
-    parser.add_argument(
-        "--verbose",
-        action="store_true",
-        help="Enable debug logging",
-    )
-
+    parser.add_argument("--chain-id", type=positive_int, default=1, help="EVM chain ID")
+    parser.add_argument("--count", type=positive_int, default=100, help="latest normal transactions")
+    parser.add_argument("--csv", metavar="PATH", help="append new transactions to CSV")
+    parser.add_argument("--workers", type=positive_int, default=3, help="parallel page requests")
+    parser.add_argument("--page-size", type=positive_int, default=1000, help="records per request (max 1000)")
+    parser.add_argument("--rps", type=positive_float, default=2.8, help="global requests per second")
+    parser.add_argument("--retries", type=positive_int, default=7, help="attempts per request")
+    parser.add_argument("--connect-timeout", type=positive_float, default=5.0)
+    parser.add_argument("--read-timeout", type=positive_float, default=25.0)
+    parser.add_argument("--base-url", default="https://api.etherscan.io/v2/api", help=argparse.SUPPRESS)
+    parser.add_argument("--verbose", action="store_true", help="enable debug logging")
     return parser
 
 
-# ============================================================
-# Entry
-# ============================================================
-
-def main() -> None:
-
+def main() -> int:
     parser = build_parser()
     args = parser.parse_args()
-
     logging.basicConfig(
-        level=(
-            logging.DEBUG
-            if args.verbose
-            else logging.INFO
-        ),
-        format=(
-            "%(asctime)s | "
-            "%(levelname)-8s | "
-            "%(message)s"
-        ),
+        level=logging.DEBUG if args.verbose else logging.INFO,
+        format="%(asctime)s | %(levelname)-8s | %(message)s",
         datefmt="%H:%M:%S",
     )
 
-    signal.signal(
-        signal.SIGINT,
-        lambda *_: sys.exit(130),
-    )
+    if args.page_size > 1000:
+        parser.error("--page-size cannot exceed 1000")
+    if args.workers > 32:
+        parser.error("--workers cannot exceed 32")
+    if args.rps > 30:
+        parser.error("--rps cannot exceed 30")
+
+    stop = StopController()
+    signal.signal(signal.SIGINT, stop.request_stop)
+    if hasattr(signal, "SIGTERM"):
+        signal.signal(signal.SIGTERM, stop.request_stop)
 
     try:
-        run(
-            address=args.address,
-            api_key=args.apikey,
-            count=max(1, args.count),
-            csv_output=args.csv,
-        )
-
+        run(args, stop)
+        return 0
     except KeyboardInterrupt:
-        logging.error("Interrupted")
-        sys.exit(130)
-
-    except Exception as e:
-        logging.exception(
-            "Fatal error: %s",
-            e,
-        )
-        sys.exit(1)
+        LOG.error("Interrupted")
+        return 130
+    except ValidationError as exc:
+        LOG.error("Configuration error: %s", exc)
+        return 2
+    except AppError as exc:
+        LOG.error("Fatal error: %s", exc)
+        return 1
+    except Exception:
+        LOG.exception("Unexpected fatal error")
+        return 1
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())
