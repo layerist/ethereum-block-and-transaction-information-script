@@ -1,18 +1,20 @@
 #!/usr/bin/env python3
 """
-Etherscan Wallet Analyzer v5
+Etherscan Wallet Analyzer v6
 
-Key improvements over v4:
-- freezes transaction pagination at a snapshot block, preventing page drift
-- supports Etherscan API V2 chains without calling every native coin "ETH"
-- only requests ETH/USD automatically on Ethereum mainnet
-- parses numeric Retry-After and HTTP-date Retry-After values
-- distinguishes retryable HTTP/API failures from permanent failures
-- validates API payloads instead of silently converting broken values to zero
-- adds direction/status/native-value fields to duplicate-safe CSV output
-- supports JSON summaries for scripts and monitoring
-- bounded, ordered parallel pagination with global pacing
-- safer signal handling and interruptible waits
+Key improvements over v5:
+- fixes page/offset pagination bug for counts not divisible by page size
+- uses one constant page size across all pages and trims only after merging
+- validates every transaction page instead of silently dropping malformed entries
+- redacts the API key from HTTP/network exception text before logging
+- recognizes JSON-RPC error payloads returned by proxy endpoints
+- retries common temporary Etherscan API errors, not only explicit rate limits
+- makes CSV deduplication chain-aware via (chain_id, tx_hash)
+- refuses to append to an incompatible CSV schema instead of corrupting it
+- validates snapshot block relationships and transaction block bounds
+- records the block used for balance retrieval in the summary
+- keeps snapshot-stable, ordered parallel pagination and global pacing
+- preserves graceful cancellation and duplicate-safe output
 
 Python: 3.10+
 Dependency: requests
@@ -237,7 +239,7 @@ class EtherscanClient:
         )
         session.mount("https://", adapter)
         session.headers.update(
-            {"User-Agent": "Etherscan-Wallet-Analyzer/5.0", "Accept": "application/json"}
+            {"User-Agent": "Etherscan-Wallet-Analyzer/6.0", "Accept": "application/json"}
         )
         self._local.session = session
         with self._sessions_lock:
@@ -288,6 +290,33 @@ class EtherscanClient:
         markers = ("rate limit", "max calls per sec", "too many requests", "throttl")
         return any(marker in text for marker in markers)
 
+    @staticmethod
+    def _is_temporary_api_error(result: Any, message: str) -> bool:
+        text = f"{message} {result}".lower()
+        markers = (
+            "timeout",
+            "timed out",
+            "temporarily unavailable",
+            "temporary unavailable",
+            "server busy",
+            "server too busy",
+            "try again",
+            "gateway",
+            "upstream",
+        )
+        return any(marker in text for marker in markers)
+
+    def _redact(self, value: object) -> str:
+        text = str(value)
+        if self.api_key:
+            text = text.replace(self.api_key, "<redacted>")
+        text = re.sub(
+            r"(?i)(apikey=)[^&\\s]+",
+            r"\\1<redacted>",
+            text,
+        )
+        return text
+
     def request(self, params: Mapping[str, Any]) -> dict[str, Any]:
         query = {**params, "chainid": self.settings.chain_id, "apikey": self.api_key}
         last_error: BaseException | None = None
@@ -317,6 +346,16 @@ class EtherscanClient:
                 if not isinstance(data, dict):
                     raise RetryableAPIError("Etherscan response is not a JSON object")
 
+                rpc_error = data.get("error")
+                if isinstance(rpc_error, dict):
+                    rpc_message = self._redact(rpc_error.get("message", rpc_error))
+                    rpc_code = rpc_error.get("code")
+                    if self._is_rate_limit(rpc_error, rpc_message):
+                        raise RateLimitError(f"JSON-RPC error {rpc_code}: {rpc_message}")
+                    if self._is_temporary_api_error(rpc_error, rpc_message):
+                        raise RetryableAPIError(f"JSON-RPC error {rpc_code}: {rpc_message}")
+                    raise APIError(f"JSON-RPC error {rpc_code}: {rpc_message}")
+
                 status = str(data.get("status", ""))
                 message = str(data.get("message", ""))
                 result = data.get("result")
@@ -325,8 +364,14 @@ class EtherscanClient:
                         self.pacer.reward()
                         return {**data, "result": []}
                     if self._is_rate_limit(result, message):
-                        raise RateLimitError(str(result or message))
-                    raise APIError(f"Etherscan API error: {result or message or 'unknown error'}")
+                        raise RateLimitError(self._redact(result or message))
+                    if self._is_temporary_api_error(result, message):
+                        raise RetryableAPIError(
+                            f"Etherscan temporary API error: {self._redact(result or message)}"
+                        )
+                    raise APIError(
+                        f"Etherscan API error: {self._redact(result or message or 'unknown error')}"
+                    )
 
                 self.pacer.reward()
                 return data
@@ -336,18 +381,30 @@ class EtherscanClient:
             except RateLimitError as exc:
                 last_error = exc
                 self.pacer.penalize()
-                LOG.warning("Rate limited (attempt %d/%d): %s", attempt + 1, self.settings.max_retries, exc)
+                LOG.warning(
+                    "Rate limited (attempt %d/%d): %s",
+                    attempt + 1,
+                    self.settings.max_retries,
+                    self._redact(exc),
+                )
                 if attempt + 1 < self.settings.max_retries:
                     self._sleep_backoff(attempt, self._retry_after(response))
             except (requests.Timeout, requests.ConnectionError, RetryableAPIError) as exc:
                 last_error = exc
-                LOG.warning("Temporary request failure (attempt %d/%d): %s", attempt + 1, self.settings.max_retries, exc)
+                LOG.warning(
+                    "Temporary request failure (attempt %d/%d): %s",
+                    attempt + 1,
+                    self.settings.max_retries,
+                    self._redact(exc),
+                )
                 if attempt + 1 < self.settings.max_retries:
                     self._sleep_backoff(attempt, self._retry_after(response))
             except requests.RequestException as exc:
-                raise APIError(f"Permanent HTTP failure: {exc}") from exc
+                raise APIError(f"Permanent HTTP failure: {self._redact(exc)}") from exc
 
-        raise APIError(f"Request failed after {self.settings.max_retries} attempts: {last_error}")
+        raise APIError(
+            f"Request failed after {self.settings.max_retries} attempts: {self._redact(last_error)}"
+        )
 
     def get_latest_block(self) -> int:
         data = self.request({"module": "proxy", "action": "eth_blockNumber"})
@@ -356,8 +413,15 @@ class EtherscanClient:
             raise APIError(f"Unexpected latest block response: {result!r}")
         return int(result, 16)
 
-    def get_balance(self, address: str) -> Decimal:
-        data = self.request({"module": "account", "action": "balance", "address": address, "tag": "latest"})
+    def get_balance(self, address: str, tag: str = "latest") -> Decimal:
+        data = self.request(
+            {
+                "module": "account",
+                "action": "balance",
+                "address": address,
+                "tag": tag,
+            }
+        )
         return wei_to_native_strict(data.get("result"), "balance")
 
     def get_eth_price(self) -> Decimal:
@@ -383,22 +447,34 @@ class EtherscanClient:
         result = data.get("result", [])
         if not isinstance(result, list):
             raise APIError(f"Unexpected transaction list for page {page}")
-        return [tx for tx in result if isinstance(tx, dict)]
+        if any(not isinstance(tx, dict) for tx in result):
+            raise APIError(f"Malformed transaction item on page {page}")
+        return result
 
     def get_transactions(self, address: str, limit: int, end_block: int) -> list[dict[str, Any]]:
         if limit <= 0:
             return []
+
+        # IMPORTANT: Etherscan's `page` is relative to `offset`.
+        # `offset` therefore must remain constant for every page. Changing the
+        # final page to a smaller offset shifts its start position and causes
+        # overlap/missing transactions.
         page_size = min(self.settings.page_size, limit)
         page_count = math.ceil(limit / page_size)
         pages: dict[int, list[dict[str, Any]]] = {}
         workers = min(self.settings.workers, page_count)
 
         with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="etherscan") as executor:
-            futures: dict[Future[list[dict[str, Any]]], int] = {}
-            for page in range(1, page_count + 1):
-                offset = min(page_size, limit - ((page - 1) * page_size))
-                future = executor.submit(self.fetch_transaction_page, address, page, offset, end_block)
-                futures[future] = page
+            futures: dict[Future[list[dict[str, Any]]], int] = {
+                executor.submit(
+                    self.fetch_transaction_page,
+                    address,
+                    page,
+                    page_size,
+                    end_block,
+                ): page
+                for page in range(1, page_count + 1)
+            }
             try:
                 for future in as_completed(futures):
                     self.stop.raise_if_set()
@@ -412,20 +488,46 @@ class EtherscanClient:
 
         ordered: list[dict[str, Any]] = []
         seen: set[str] = set()
+
         for page in range(1, page_count + 1):
-            batch = pages.get(page, [])
+            batch = pages.get(page)
+            if batch is None:
+                raise APIError(f"Transaction page {page} was not fetched")
             if not batch:
                 break
+
             for tx in batch:
                 tx_hash = str(tx.get("hash", "")).lower()
-                if not TX_HASH_RE.fullmatch(tx_hash) or tx_hash in seen:
+                if not TX_HASH_RE.fullmatch(tx_hash):
+                    raise APIError(
+                        f"Invalid transaction hash on page {page}: {tx.get('hash')!r}"
+                    )
+
+                block_raw = tx.get("blockNumber")
+                try:
+                    block_number = int(str(block_raw))
+                except (TypeError, ValueError) as exc:
+                    raise APIError(
+                        f"Invalid blockNumber for transaction {tx_hash}: {block_raw!r}"
+                    ) from exc
+                if block_number < 0 or block_number > end_block:
+                    raise APIError(
+                        f"Transaction {tx_hash} is outside snapshot block {end_block}: "
+                        f"block={block_number}"
+                    )
+
+                if tx_hash in seen:
+                    LOG.debug("Duplicate transaction skipped: %s", tx_hash)
                     continue
+
                 seen.add(tx_hash)
                 ordered.append(tx)
                 if len(ordered) >= limit:
                     return ordered
-            if len(batch) < min(page_size, limit - ((page - 1) * page_size)):
+
+            if len(batch) < page_size:
                 break
+
         return ordered
 
 
@@ -520,22 +622,33 @@ def calculate_stats(txs: Sequence[Mapping[str, Any]], address: str) -> TxStats:
     return TxStats(received, sent, fees, successful, failed, self_transfers)
 
 
-def load_existing_hashes(path: Path) -> set[str]:
+def load_existing_keys(path: Path) -> set[tuple[str, str]]:
     if not path.exists() or path.stat().st_size == 0:
         return set()
-    hashes: set[str] = set()
+
+    keys: set[tuple[str, str]] = set()
     try:
         with path.open("r", encoding="utf-8-sig", newline="") as handle:
             reader = csv.DictReader(handle)
-            if not reader.fieldnames or "hash" not in reader.fieldnames:
-                raise AppError(f"Existing CSV {path} has no 'hash' column")
-            for row in reader:
+            actual_fields = tuple(reader.fieldnames or ())
+            if actual_fields != CSV_FIELDS:
+                raise AppError(
+                    f"Existing CSV {path} has an incompatible schema. "
+                    "Use a new CSV path or migrate the file before appending. "
+                    f"Expected columns: {', '.join(CSV_FIELDS)}"
+                )
+
+            for row_number, row in enumerate(reader, start=2):
+                chain_id = str(row.get("chain_id", "")).strip()
                 tx_hash = str(row.get("hash", "")).lower()
-                if TX_HASH_RE.fullmatch(tx_hash):
-                    hashes.add(tx_hash)
+                if not chain_id.isdigit() or not TX_HASH_RE.fullmatch(tx_hash):
+                    LOG.warning("Ignoring malformed CSV row %d in %s", row_number, path)
+                    continue
+                keys.add((chain_id, tx_hash))
     except (OSError, csv.Error) as exc:
         raise AppError(f"Cannot read existing CSV {path}: {exc}") from exc
-    return hashes
+
+    return keys
 
 
 def tx_to_csv_row(tx: Mapping[str, Any], *, address: str, settings: Settings) -> dict[str, Any]:
@@ -566,7 +679,7 @@ def tx_to_csv_row(tx: Mapping[str, Any], *, address: str, settings: Settings) ->
 def append_csv(path: Path, txs: Iterable[Mapping[str, Any]], *, address: str, settings: Settings) -> int:
     path = path.expanduser().resolve()
     path.parent.mkdir(parents=True, exist_ok=True)
-    existing = load_existing_hashes(path)
+    existing = load_existing_keys(path)
     needs_header = not path.exists() or path.stat().st_size == 0
     written = 0
     try:
@@ -576,10 +689,11 @@ def append_csv(path: Path, txs: Iterable[Mapping[str, Any]], *, address: str, se
                 writer.writeheader()
             for tx in txs:
                 tx_hash = str(tx.get("hash", "")).lower()
-                if not TX_HASH_RE.fullmatch(tx_hash) or tx_hash in existing:
+                key = (settings.chain_id, tx_hash)
+                if not TX_HASH_RE.fullmatch(tx_hash) or key in existing:
                     continue
                 writer.writerow(tx_to_csv_row(tx, address=address, settings=settings))
-                existing.add(tx_hash)
+                existing.add(key)
                 written += 1
             handle.flush()
             os.fsync(handle.fileno())
@@ -588,12 +702,13 @@ def append_csv(path: Path, txs: Iterable[Mapping[str, Any]], *, address: str, se
     return written
 
 
-def summary_dict(*, address: str, balance: Decimal, price_usd: Decimal | None, txs: Sequence[Mapping[str, Any]], stats: TxStats, elapsed: float, settings: Settings, snapshot_block: int) -> dict[str, Any]:
+def summary_dict(*, address: str, balance: Decimal, balance_block: int, price_usd: Decimal | None, txs: Sequence[Mapping[str, Any]], stats: TxStats, elapsed: float, settings: Settings, snapshot_block: int) -> dict[str, Any]:
     result: dict[str, Any] = {
         "address": address,
         "chain_id": settings.chain_id,
         "native_symbol": settings.native_symbol,
         "snapshot_block": snapshot_block,
+        "balance_block": balance_block,
         "balance": str(balance),
         "transactions": len(txs),
         "stats": {**asdict(stats), "net_flow": stats.net_flow},
@@ -613,6 +728,7 @@ def print_summary(summary: Mapping[str, Any]) -> None:
     LOG.info("Address            : %s", summary["address"])
     LOG.info("Chain ID           : %s", summary["chain_id"])
     LOG.info("Snapshot block     : %s", summary["snapshot_block"])
+    LOG.info("Balance block      : %s", summary["balance_block"])
     LOG.info("Balance            : %s %s", format_decimal(Decimal(summary["balance"])), symbol)
     if "price_usd" in summary:
         LOG.info("%s price          : $%s", symbol, format_decimal(Decimal(summary["price_usd"]), 2))
@@ -649,8 +765,30 @@ def run(args: argparse.Namespace, stop: StopController) -> None:
 
     started = time.perf_counter()
     with EtherscanClient(api_key, settings, stop) as client:
-        snapshot_block = args.end_block if args.end_block is not None else client.get_latest_block()
-        balance = client.get_balance(address)
+        latest_block = client.get_latest_block()
+        snapshot_block = args.end_block if args.end_block is not None else latest_block
+        if snapshot_block > latest_block:
+            raise ValidationError(
+                f"--end-block {snapshot_block} is above latest block {latest_block}"
+            )
+
+        # Etherscan's normal balance endpoint supports a specific hex block only
+        # within the most recent 128 blocks. For older snapshots, keep the
+        # analyzer usable on free plans by reporting the latest balance and
+        # explicitly recording which block that balance belongs to.
+        if latest_block - snapshot_block <= 128:
+            balance_block = snapshot_block
+            balance = client.get_balance(address, hex(snapshot_block))
+        else:
+            balance_block = latest_block
+            LOG.warning(
+                "Snapshot block %d is older than Etherscan's recent-balance window; "
+                "using latest balance at block %d. Historical balance requires the "
+                "dedicated historical-balance endpoint.",
+                snapshot_block,
+                latest_block,
+            )
+            balance = client.get_balance(address, "latest")
         price_usd: Decimal | None = None
         if args.price_auto and settings.chain_id == "1" and settings.native_symbol == "ETH":
             try:
@@ -663,6 +801,7 @@ def run(args: argparse.Namespace, stop: StopController) -> None:
     summary = summary_dict(
         address=address,
         balance=balance,
+        balance_block=balance_block,
         price_usd=price_usd,
         txs=txs,
         stats=stats,
