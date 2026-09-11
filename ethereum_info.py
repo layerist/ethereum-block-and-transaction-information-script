@@ -1,20 +1,16 @@
 #!/usr/bin/env python3
 """
-Etherscan Wallet Analyzer v6
+Etherscan Wallet Analyzer v7
 
-Key improvements over v5:
-- fixes page/offset pagination bug for counts not divisible by page size
-- uses one constant page size across all pages and trims only after merging
-- validates every transaction page instead of silently dropping malformed entries
-- redacts the API key from HTTP/network exception text before logging
-- recognizes JSON-RPC error payloads returned by proxy endpoints
-- retries common temporary Etherscan API errors, not only explicit rate limits
-- makes CSV deduplication chain-aware via (chain_id, tx_hash)
-- refuses to append to an incompatible CSV schema instead of corrupting it
-- validates snapshot block relationships and transaction block bounds
-- records the block used for balance retrieval in the summary
-- keeps snapshot-stable, ordered parallel pagination and global pacing
-- preserves graceful cancellation and duplicate-safe output
+Key improvements over v6:
+- strictly validates transaction numeric/address/status fields before accounting
+- refuses silent zero-substitution for malformed API values in stats and CSV output
+- recreates a thread-local HTTP session after transport failures
+- validates backoff/jitter/pool configuration more completely
+- verifies descending pagination order across page boundaries
+- checks page ordering so unstable/malformed pagination fails loudly
+- limits CSV dedupe memory to the active chain while preserving schema validation
+- keeps API-key redaction, retry pacing, snapshot-stable pagination and graceful shutdown
 
 Python: 3.10+
 Dependency: requests
@@ -134,6 +130,14 @@ class Settings:
             raise ValidationError("workers must be in [1, 32]")
         if self.pool_size < self.workers:
             raise ValidationError("pool_size must be at least workers")
+        if self.pool_size > 256:
+            raise ValidationError("pool_size must be <= 256")
+        if self.backoff_base <= 0 or self.backoff_max <= 0:
+            raise ValidationError("backoff values must be positive")
+        if self.backoff_base > self.backoff_max:
+            raise ValidationError("backoff_base cannot exceed backoff_max")
+        if not 0 <= self.jitter <= 1:
+            raise ValidationError("jitter must be in [0, 1]")
 
 
 @dataclass(frozen=True, slots=True)
@@ -239,7 +243,7 @@ class EtherscanClient:
         )
         session.mount("https://", adapter)
         session.headers.update(
-            {"User-Agent": "Etherscan-Wallet-Analyzer/6.0", "Accept": "application/json"}
+            {"User-Agent": "Etherscan-Wallet-Analyzer/7.0", "Accept": "application/json"}
         )
         self._local.session = session
         with self._sessions_lock:
@@ -251,6 +255,20 @@ class EtherscanClient:
             sessions, self._sessions = self._sessions, []
         for session in sessions:
             session.close()
+
+    def _discard_thread_session(self) -> None:
+        session = getattr(self._local, "session", None)
+        if session is None:
+            return
+        try:
+            session.close()
+        finally:
+            self._local.session = None
+            with self._sessions_lock:
+                try:
+                    self._sessions.remove(session)
+                except ValueError:
+                    pass
 
     def _sleep_backoff(self, attempt: int, retry_after: float | None = None) -> None:
         if retry_after is None:
@@ -391,6 +409,8 @@ class EtherscanClient:
                     self._sleep_backoff(attempt, self._retry_after(response))
             except (requests.Timeout, requests.ConnectionError, RetryableAPIError) as exc:
                 last_error = exc
+                if isinstance(exc, (requests.Timeout, requests.ConnectionError)):
+                    self._discard_thread_session()
                 LOG.warning(
                     "Temporary request failure (attempt %d/%d): %s",
                     attempt + 1,
@@ -488,6 +508,7 @@ class EtherscanClient:
 
         ordered: list[dict[str, Any]] = []
         seen: set[str] = set()
+        previous_block: int | None = None
 
         for page in range(1, page_count + 1):
             batch = pages.get(page)
@@ -496,25 +517,17 @@ class EtherscanClient:
             if not batch:
                 break
 
-            for tx in batch:
-                tx_hash = str(tx.get("hash", "")).lower()
-                if not TX_HASH_RE.fullmatch(tx_hash):
-                    raise APIError(
-                        f"Invalid transaction hash on page {page}: {tx.get('hash')!r}"
-                    )
+            for raw_tx in batch:
+                tx = validate_transaction(raw_tx, page=page, end_block=end_block)
+                tx_hash = str(tx["hash"]).lower()
+                block_number = int(str(tx["blockNumber"]))
 
-                block_raw = tx.get("blockNumber")
-                try:
-                    block_number = int(str(block_raw))
-                except (TypeError, ValueError) as exc:
+                if previous_block is not None and block_number > previous_block:
                     raise APIError(
-                        f"Invalid blockNumber for transaction {tx_hash}: {block_raw!r}"
-                    ) from exc
-                if block_number < 0 or block_number > end_block:
-                    raise APIError(
-                        f"Transaction {tx_hash} is outside snapshot block {end_block}: "
-                        f"block={block_number}"
+                        f"Transaction page {page} is not sorted descending by block: "
+                        f"{block_number} followed {previous_block}"
                     )
+                previous_block = block_number
 
                 if tx_hash in seen:
                     LOG.debug("Duplicate transaction skipped: %s", tx_hash)
@@ -539,6 +552,56 @@ def decimal_strict(value: Any, field: str) -> Decimal:
     if not result.is_finite():
         raise APIError(f"Non-finite numeric value for {field}: {value!r}")
     return result
+
+
+def int_strict(value: Any, field: str, *, minimum: int = 0) -> int:
+    try:
+        number = int(str(value))
+    except (TypeError, ValueError) as exc:
+        raise APIError(f"Invalid integer value for {field}: {value!r}") from exc
+    if number < minimum:
+        raise APIError(f"{field} must be >= {minimum}: {value!r}")
+    return number
+
+
+def validate_optional_evm_address(value: Any, field: str) -> str:
+    text = str(value or "").strip().lower()
+    # Contract creation legitimately has an empty `to` field.
+    if text == "" and field == "to":
+        return text
+    if not ADDRESS_RE.fullmatch(text):
+        raise APIError(f"Invalid {field} address: {value!r}")
+    return text
+
+
+def validate_transaction(tx: Mapping[str, Any], *, page: int, end_block: int) -> dict[str, Any]:
+    tx_hash = str(tx.get("hash", "")).lower()
+    if not TX_HASH_RE.fullmatch(tx_hash):
+        raise APIError(f"Invalid transaction hash on page {page}: {tx.get('hash')!r}")
+
+    block_number = int_strict(tx.get("blockNumber"), f"blockNumber for {tx_hash}")
+    if block_number > end_block:
+        raise APIError(
+            f"Transaction {tx_hash} is outside snapshot block {end_block}: block={block_number}"
+        )
+
+    # Validate every field used by accounting/export. Returning a shallow copy
+    # keeps the original API shape while guaranteeing downstream calculations
+    # cannot silently turn malformed values into zero.
+    int_strict(tx.get("timeStamp"), f"timeStamp for {tx_hash}")
+    validate_optional_evm_address(tx.get("from"), "from")
+    validate_optional_evm_address(tx.get("to"), "to")
+    for field in ("value", "gas", "gasPrice", "gasUsed", "nonce", "confirmations"):
+        int_strict(tx.get(field, "0"), f"{field} for {tx_hash}")
+
+    is_error = str(tx.get("isError", "0"))
+    receipt = str(tx.get("txreceipt_status", "1"))
+    if is_error not in {"0", "1"}:
+        raise APIError(f"Invalid isError for {tx_hash}: {is_error!r}")
+    if receipt not in {"", "0", "1"}:
+        raise APIError(f"Invalid txreceipt_status for {tx_hash}: {receipt!r}")
+
+    return dict(tx)
 
 
 def safe_decimal(value: Any) -> Decimal:
@@ -581,7 +644,9 @@ def transaction_succeeded(tx: Mapping[str, Any]) -> bool:
 
 
 def transaction_fee_native(tx: Mapping[str, Any]) -> Decimal:
-    return wei_to_native(safe_decimal(tx.get("gasUsed")) * safe_decimal(tx.get("gasPrice")))
+    gas_used = decimal_strict(tx.get("gasUsed"), "gasUsed")
+    gas_price = decimal_strict(tx.get("gasPrice"), "gasPrice")
+    return (gas_used * gas_price) / WEI_PER_COIN
 
 
 def transaction_direction(tx: Mapping[str, Any], address: str) -> str:
@@ -607,7 +672,7 @@ def calculate_stats(txs: Sequence[Mapping[str, Any]], address: str) -> TxStats:
         failed += int(not succeeded)
         tx_from = str(tx.get("from", "")).lower()
         tx_to = str(tx.get("to", "")).lower()
-        value = wei_to_native(tx.get("value"))
+        value = wei_to_native_strict(tx.get("value"), "value")
 
         if tx_from == address and tx_to == address:
             self_transfers += 1
@@ -622,7 +687,7 @@ def calculate_stats(txs: Sequence[Mapping[str, Any]], address: str) -> TxStats:
     return TxStats(received, sent, fees, successful, failed, self_transfers)
 
 
-def load_existing_keys(path: Path) -> set[tuple[str, str]]:
+def load_existing_keys(path: Path, chain_id_filter: str | None = None) -> set[tuple[str, str]]:
     if not path.exists() or path.stat().st_size == 0:
         return set()
 
@@ -644,7 +709,8 @@ def load_existing_keys(path: Path) -> set[tuple[str, str]]:
                 if not chain_id.isdigit() or not TX_HASH_RE.fullmatch(tx_hash):
                     LOG.warning("Ignoring malformed CSV row %d in %s", row_number, path)
                     continue
-                keys.add((chain_id, tx_hash))
+                if chain_id_filter is None or chain_id == chain_id_filter:
+                    keys.add((chain_id, tx_hash))
     except (OSError, csv.Error) as exc:
         raise AppError(f"Cannot read existing CSV {path}: {exc}") from exc
 
@@ -679,7 +745,7 @@ def tx_to_csv_row(tx: Mapping[str, Any], *, address: str, settings: Settings) ->
 def append_csv(path: Path, txs: Iterable[Mapping[str, Any]], *, address: str, settings: Settings) -> int:
     path = path.expanduser().resolve()
     path.parent.mkdir(parents=True, exist_ok=True)
-    existing = load_existing_keys(path)
+    existing = load_existing_keys(path, settings.chain_id)
     needs_header = not path.exists() or path.stat().st_size == 0
     written = 0
     try:
@@ -757,6 +823,9 @@ def run(args: argparse.Namespace, stop: StopController) -> None:
         connect_timeout=args.connect_timeout,
         read_timeout=args.read_timeout,
         max_retries=args.retries,
+        backoff_base=args.backoff_base,
+        backoff_max=args.backoff_max,
+        jitter=args.jitter,
         requests_per_second=args.rps,
         page_size=args.page_size,
         workers=args.workers,
@@ -870,6 +939,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--page-size", type=positive_int, default=1000, help="records per request (max 1000)")
     parser.add_argument("--rps", type=positive_float, default=2.8, help="global requests per second")
     parser.add_argument("--retries", type=positive_int, default=7, help="attempts per request")
+    parser.add_argument("--backoff-base", type=positive_float, default=1.0, help="initial retry backoff seconds")
+    parser.add_argument("--backoff-max", type=positive_float, default=30.0, help="maximum retry/backoff seconds")
+    parser.add_argument("--jitter", type=float, default=0.25, help="backoff jitter fraction in [0, 1]")
     parser.add_argument("--connect-timeout", type=positive_float, default=5.0)
     parser.add_argument("--read-timeout", type=positive_float, default=25.0)
     parser.add_argument("--base-url", default=DEFAULT_BASE_URL, help=argparse.SUPPRESS)
@@ -893,6 +965,12 @@ def main() -> int:
         parser.error("--rps cannot exceed 30")
     if args.retries > 20:
         parser.error("--retries cannot exceed 20")
+    if args.pool_size > 256:
+        parser.error("--pool-size cannot exceed 256")
+    if not 0 <= args.jitter <= 1:
+        parser.error("--jitter must be in [0, 1]")
+    if args.backoff_base > args.backoff_max:
+        parser.error("--backoff-base cannot exceed --backoff-max")
 
     stop = StopController()
     signal.signal(signal.SIGINT, stop.request_stop)
