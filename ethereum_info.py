@@ -1,16 +1,19 @@
 #!/usr/bin/env python3
 """
-Etherscan Wallet Analyzer v7
+Etherscan Wallet Analyzer v8
 
-Key improvements over v6:
-- strictly validates transaction numeric/address/status fields before accounting
-- refuses silent zero-substitution for malformed API values in stats and CSV output
-- recreates a thread-local HTTP session after transport failures
-- validates backoff/jitter/pool configuration more completely
-- verifies descending pagination order across page boundaries
-- checks page ordering so unstable/malformed pagination fails loudly
-- limits CSV dedupe memory to the active chain while preserving schema validation
-- keeps API-key redaction, retry pacing, snapshot-stable pagination and graceful shutdown
+A defensive, snapshot-aware analyzer for EVM normal transactions through
+Etherscan API V2.
+
+Highlights:
+- strict validation of API payloads before accounting or CSV export
+- snapshot-stable transaction pagination with cross-page ordering checks
+- bounded parallel page fetching and global request pacing
+- adaptive retry/backoff with Retry-After support and API-key redaction
+- thread-local HTTP sessions recreated after transport failures
+- correct recent-block balance lookup plus optional PRO historical balance
+- memory-bounded CSV deduplication against only hashes being appended
+- explicit sampled-flow semantics, JSON output, and graceful interruption
 
 Python: 3.10+
 Dependency: requests
@@ -29,7 +32,7 @@ import re
 import signal
 import threading
 import time
-from concurrent.futures import Future, ThreadPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation, ROUND_DOWN, getcontext
@@ -41,14 +44,18 @@ from urllib.parse import urlparse
 import requests
 from requests.adapters import HTTPAdapter
 
-getcontext().prec = 50
+getcontext().prec = 80
 
 LOG = logging.getLogger("etherscan_wallet_analyzer")
 ADDRESS_RE = re.compile(r"^0x[a-fA-F0-9]{40}$")
 TX_HASH_RE = re.compile(r"^0x[a-fA-F0-9]{64}$")
 HEX_QUANTITY_RE = re.compile(r"^0x[0-9a-fA-F]+$")
+DECIMAL_INTEGER_RE = re.compile(r"^(?:0|[1-9][0-9]*)$")
+SYMBOL_RE = re.compile(r"^[A-Z0-9][A-Z0-9._-]{0,15}$")
+METHOD_ID_RE = re.compile(r"^(?:0x|0x[a-fA-F0-9]{8})$")
 WEI_PER_COIN = Decimal("1000000000000000000")
 DEFAULT_BASE_URL = "https://api.etherscan.io/v2/api"
+RECENT_BALANCE_BLOCK_WINDOW = 128
 
 CSV_FIELDS = (
     "chain_id",
@@ -73,13 +80,25 @@ CSV_FIELDS = (
     "confirmations",
 )
 
+REQUIRED_TX_INTEGER_FIELDS = (
+    "blockNumber",
+    "timeStamp",
+    "transactionIndex",
+    "value",
+    "gas",
+    "gasPrice",
+    "gasUsed",
+    "nonce",
+    "confirmations",
+)
+
 
 class AppError(RuntimeError):
     """Base application error."""
 
 
 class APIError(AppError):
-    """Etherscan returned an API-level error."""
+    """Etherscan returned an invalid or unsuccessful API response."""
 
 
 class RetryableAPIError(APIError):
@@ -114,16 +133,34 @@ class Settings:
         parsed = urlparse(self.base_url)
         if parsed.scheme != "https" or not parsed.netloc:
             raise ValidationError("base_url must be a valid HTTPS URL")
+        if parsed.username is not None or parsed.password is not None:
+            raise ValidationError("base_url must not contain credentials")
+        if parsed.fragment:
+            raise ValidationError("base_url must not contain a URL fragment")
         if not self.chain_id.isdigit() or int(self.chain_id) <= 0:
             raise ValidationError("chain_id must be a positive integer")
-        if not self.native_symbol.strip():
-            raise ValidationError("native_symbol cannot be empty")
-        if self.connect_timeout <= 0 or self.read_timeout <= 0:
-            raise ValidationError("timeouts must be positive")
+        if not SYMBOL_RE.fullmatch(self.native_symbol):
+            raise ValidationError(
+                "native_symbol must be 1-16 characters using A-Z, 0-9, '.', '_' or '-'"
+            )
+
+        finite_positive = {
+            "connect_timeout": self.connect_timeout,
+            "read_timeout": self.read_timeout,
+            "backoff_base": self.backoff_base,
+            "backoff_max": self.backoff_max,
+            "requests_per_second": self.requests_per_second,
+        }
+        for name, value in finite_positive.items():
+            if not math.isfinite(value) or value <= 0:
+                raise ValidationError(f"{name} must be a finite positive number")
+
+        if not math.isfinite(self.jitter) or not 0 <= self.jitter <= 1:
+            raise ValidationError("jitter must be a finite number in [0, 1]")
         if not 1 <= self.max_retries <= 20:
             raise ValidationError("max_retries must be in [1, 20]")
-        if not 0 < self.requests_per_second <= 30:
-            raise ValidationError("requests_per_second must be in (0, 30]")
+        if self.requests_per_second > 30:
+            raise ValidationError("requests_per_second must be <= 30")
         if not 1 <= self.page_size <= 1000:
             raise ValidationError("page_size must be in [1, 1000]")
         if not 1 <= self.workers <= 32:
@@ -132,12 +169,8 @@ class Settings:
             raise ValidationError("pool_size must be at least workers")
         if self.pool_size > 256:
             raise ValidationError("pool_size must be <= 256")
-        if self.backoff_base <= 0 or self.backoff_max <= 0:
-            raise ValidationError("backoff values must be positive")
         if self.backoff_base > self.backoff_max:
             raise ValidationError("backoff_base cannot exceed backoff_max")
-        if not 0 <= self.jitter <= 1:
-            raise ValidationError("jitter must be in [0, 1]")
 
 
 @dataclass(frozen=True, slots=True)
@@ -155,6 +188,8 @@ class TxStats:
 
 
 class StopController:
+    """Cooperative cancellation shared by request and worker threads."""
+
     def __init__(self) -> None:
         self.event = threading.Event()
         self._signal_count = 0
@@ -175,7 +210,10 @@ class StopController:
             raise KeyboardInterrupt
 
     def wait(self, seconds: float) -> None:
-        if seconds > 0 and self.event.wait(seconds):
+        if seconds <= 0:
+            self.raise_if_set()
+            return
+        if self.event.wait(seconds):
             raise KeyboardInterrupt
 
 
@@ -211,6 +249,8 @@ class Pacer:
 
 
 class EtherscanClient:
+    """Small Etherscan API V2 client with retries, pacing and validation."""
+
     def __init__(self, api_key: str, settings: Settings, stop: StopController) -> None:
         api_key = api_key.strip()
         if len(api_key) < 10:
@@ -234,6 +274,7 @@ class EtherscanClient:
         session = getattr(self._local, "session", None)
         if session is not None:
             return session
+
         session = requests.Session()
         adapter = HTTPAdapter(
             pool_connections=self.settings.pool_size,
@@ -243,7 +284,10 @@ class EtherscanClient:
         )
         session.mount("https://", adapter)
         session.headers.update(
-            {"User-Agent": "Etherscan-Wallet-Analyzer/7.0", "Accept": "application/json"}
+            {
+                "User-Agent": "Etherscan-Wallet-Analyzer/8.0",
+                "Accept": "application/json",
+            }
         )
         self._local.session = session
         with self._sessions_lock:
@@ -254,7 +298,10 @@ class EtherscanClient:
         with self._sessions_lock:
             sessions, self._sessions = self._sessions, []
         for session in sessions:
-            session.close()
+            try:
+                session.close()
+            except Exception:
+                LOG.debug("Ignoring session close failure", exc_info=True)
 
     def _discard_thread_session(self) -> None:
         session = getattr(self._local, "session", None)
@@ -272,10 +319,18 @@ class EtherscanClient:
 
     def _sleep_backoff(self, attempt: int, retry_after: float | None = None) -> None:
         if retry_after is None:
-            base = min(self.settings.backoff_base * (2**attempt), self.settings.backoff_max)
-            delay = base * random.uniform(1.0 - self.settings.jitter, 1.0 + self.settings.jitter)
+            base = min(
+                self.settings.backoff_base * (2**attempt),
+                self.settings.backoff_max,
+            )
+            delay = base * random.uniform(
+                1.0 - self.settings.jitter,
+                1.0 + self.settings.jitter,
+            )
+            delay = min(delay, self.settings.backoff_max)
         else:
-            delay = min(max(retry_after, 0.0), self.settings.backoff_max)
+            # Retry-After is authoritative, but cap pathological server values.
+            delay = min(retry_after, max(self.settings.backoff_max, 300.0))
         LOG.debug("Retrying in %.2f seconds", delay)
         self.stop.wait(delay)
 
@@ -287,25 +342,36 @@ class EtherscanClient:
         if not raw:
             return None
         try:
-            return max(float(raw), 0.0)
+            seconds = float(raw)
+            if not math.isfinite(seconds):
+                return None
+            return max(seconds, 0.0)
         except ValueError:
             try:
                 dt = parsedate_to_datetime(raw)
                 if dt.tzinfo is None:
                     dt = dt.replace(tzinfo=timezone.utc)
-                return max((dt - datetime.now(timezone.utc)).total_seconds(), 0.0)
+                seconds = (dt - datetime.now(timezone.utc)).total_seconds()
+                return max(seconds, 0.0) if math.isfinite(seconds) else None
             except (TypeError, ValueError, OverflowError):
                 return None
 
     @staticmethod
-    def _is_no_transactions(result: Any, message: str) -> bool:
+    def _is_no_records(result: Any, message: str) -> bool:
         text = f"{message} {result}".lower()
-        return result == [] or "no transactions found" in text
+        markers = ("no transactions found", "no records found")
+        return any(marker in text for marker in markers)
 
     @staticmethod
     def _is_rate_limit(result: Any, message: str) -> bool:
         text = f"{message} {result}".lower()
-        markers = ("rate limit", "max calls per sec", "too many requests", "throttl")
+        markers = (
+            "rate limit",
+            "max calls per sec",
+            "too many requests",
+            "throttl",
+            "max rate limit reached",
+        )
         return any(marker in text for marker in markers)
 
     @staticmethod
@@ -321,6 +387,7 @@ class EtherscanClient:
             "try again",
             "gateway",
             "upstream",
+            "service unavailable",
         )
         return any(marker in text for marker in markers)
 
@@ -329,13 +396,18 @@ class EtherscanClient:
         if self.api_key:
             text = text.replace(self.api_key, "<redacted>")
         text = re.sub(
-            r"(?i)(apikey=)[^&\\s]+",
-            r"\\1<redacted>",
+            r"(?i)(apikey(?:%3[dD]|=))[^&\\s]+",
+            r"\1<redacted>",
             text,
         )
         return text
 
-    def request(self, params: Mapping[str, Any]) -> dict[str, Any]:
+    def request(
+        self,
+        params: Mapping[str, Any],
+        *,
+        allow_no_records: bool = False,
+    ) -> dict[str, Any]:
         query = {**params, "chainid": self.settings.chain_id, "apikey": self.api_key}
         last_error: BaseException | None = None
 
@@ -359,37 +431,53 @@ class EtherscanClient:
                 try:
                     data = response.json()
                 except ValueError as exc:
-                    preview = response.text[:200].replace("\n", " ")
+                    preview = self._redact(response.text[:200].replace("\n", " "))
                     raise RetryableAPIError(f"Invalid JSON response: {preview!r}") from exc
+
                 if not isinstance(data, dict):
                     raise RetryableAPIError("Etherscan response is not a JSON object")
 
                 rpc_error = data.get("error")
-                if isinstance(rpc_error, dict):
-                    rpc_message = self._redact(rpc_error.get("message", rpc_error))
-                    rpc_code = rpc_error.get("code")
+                if rpc_error is not None:
+                    rpc_message = self._redact(
+                        rpc_error.get("message", rpc_error)
+                        if isinstance(rpc_error, dict)
+                        else rpc_error
+                    )
+                    rpc_code = rpc_error.get("code") if isinstance(rpc_error, dict) else None
                     if self._is_rate_limit(rpc_error, rpc_message):
                         raise RateLimitError(f"JSON-RPC error {rpc_code}: {rpc_message}")
                     if self._is_temporary_api_error(rpc_error, rpc_message):
                         raise RetryableAPIError(f"JSON-RPC error {rpc_code}: {rpc_message}")
                     raise APIError(f"JSON-RPC error {rpc_code}: {rpc_message}")
 
-                status = str(data.get("status", ""))
+                status_raw = data.get("status")
+                status = "" if status_raw is None else str(status_raw)
                 message = str(data.get("message", ""))
                 result = data.get("result")
+
                 if status == "0":
-                    if self._is_no_transactions(result, message):
+                    if allow_no_records and self._is_no_records(result, message):
                         self.pacer.reward()
                         return {**data, "result": []}
                     if self._is_rate_limit(result, message):
                         raise RateLimitError(self._redact(result or message))
                     if self._is_temporary_api_error(result, message):
                         raise RetryableAPIError(
-                            f"Etherscan temporary API error: {self._redact(result or message)}"
+                            f"Etherscan temporary API error: "
+                            f"{self._redact(result or message or 'unknown error')}"
                         )
                     raise APIError(
-                        f"Etherscan API error: {self._redact(result or message or 'unknown error')}"
+                        f"Etherscan API error: "
+                        f"{self._redact(result or message or 'unknown error')}"
                     )
+
+                # Account-style API responses use status=1. Proxy/JSON-RPC-style
+                # responses may omit status entirely, so both forms are accepted.
+                if status not in {"", "1"}:
+                    raise APIError(f"Unexpected Etherscan status value: {status!r}")
+                if "result" not in data:
+                    raise APIError("Etherscan response is missing the result field")
 
                 self.pacer.reward()
                 return data
@@ -423,7 +511,8 @@ class EtherscanClient:
                 raise APIError(f"Permanent HTTP failure: {self._redact(exc)}") from exc
 
         raise APIError(
-            f"Request failed after {self.settings.max_retries} attempts: {self._redact(last_error)}"
+            f"Request failed after {self.settings.max_retries} attempts: "
+            f"{self._redact(last_error or 'unknown error')}"
         )
 
     def get_latest_block(self) -> int:
@@ -444,14 +533,34 @@ class EtherscanClient:
         )
         return wei_to_native_strict(data.get("result"), "balance")
 
+    def get_historical_balance(self, address: str, block_number: int) -> Decimal:
+        data = self.request(
+            {
+                "module": "account",
+                "action": "balancehistory",
+                "address": address,
+                "blockno": block_number,
+            }
+        )
+        return wei_to_native_strict(data.get("result"), "historical balance")
+
     def get_eth_price(self) -> Decimal:
         data = self.request({"module": "stats", "action": "ethprice"})
         result = data.get("result")
         if not isinstance(result, dict):
             raise APIError("Unexpected ETH price response")
-        return decimal_strict(result.get("ethusd"), "ethusd")
+        price = decimal_strict(result.get("ethusd"), "ethusd")
+        if price < 0:
+            raise APIError(f"ETH/USD price cannot be negative: {price}")
+        return price
 
-    def fetch_transaction_page(self, address: str, page: int, offset: int, end_block: int) -> list[dict[str, Any]]:
+    def fetch_transaction_page(
+        self,
+        address: str,
+        page: int,
+        offset: int,
+        end_block: int,
+    ) -> list[dict[str, Any]]:
         data = self.request(
             {
                 "module": "account",
@@ -462,55 +571,107 @@ class EtherscanClient:
                 "page": page,
                 "offset": offset,
                 "sort": "desc",
-            }
+            },
+            allow_no_records=True,
         )
         result = data.get("result", [])
         if not isinstance(result, list):
             raise APIError(f"Unexpected transaction list for page {page}")
         if any(not isinstance(tx, dict) for tx in result):
             raise APIError(f"Malformed transaction item on page {page}")
+        if len(result) > offset:
+            raise APIError(
+                f"Etherscan returned {len(result)} rows for page {page}, exceeding offset {offset}"
+            )
         return result
 
-    def get_transactions(self, address: str, limit: int, end_block: int) -> list[dict[str, Any]]:
-        if limit <= 0:
-            return []
+    def _fetch_pages_bounded(
+        self,
+        address: str,
+        page_count: int,
+        page_size: int,
+        end_block: int,
+    ) -> tuple[dict[int, list[dict[str, Any]]], int]:
+        """Fetch at most `workers` pages concurrently without pre-queuing all pages."""
 
-        # IMPORTANT: Etherscan's `page` is relative to `offset`.
-        # `offset` therefore must remain constant for every page. Changing the
-        # final page to a smaller offset shifts its start position and causes
-        # overlap/missing transactions.
-        page_size = min(self.settings.page_size, limit)
-        page_count = math.ceil(limit / page_size)
         pages: dict[int, list[dict[str, Any]]] = {}
         workers = min(self.settings.workers, page_count)
+        terminal_page = page_count
+        next_page = 1
+        executor = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="etherscan")
+        inflight: dict[Future[list[dict[str, Any]]], int] = {}
 
-        with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="etherscan") as executor:
-            futures: dict[Future[list[dict[str, Any]]], int] = {
-                executor.submit(
+        def submit_available() -> None:
+            nonlocal next_page
+            while len(inflight) < workers and next_page <= terminal_page:
+                page = next_page
+                next_page += 1
+                future = executor.submit(
                     self.fetch_transaction_page,
                     address,
                     page,
                     page_size,
                     end_block,
-                ): page
-                for page in range(1, page_count + 1)
-            }
-            try:
-                for future in as_completed(futures):
-                    self.stop.raise_if_set()
-                    page = futures[future]
-                    pages[page] = future.result()
-                    LOG.debug("Fetched page %d: %d transactions", page, len(pages[page]))
-            except BaseException:
-                for future in futures:
-                    future.cancel()
-                raise
+                )
+                inflight[future] = page
+
+        try:
+            submit_available()
+            while inflight:
+                self.stop.raise_if_set()
+                done, _ = wait(tuple(inflight), return_when=FIRST_COMPLETED, timeout=0.25)
+                if not done:
+                    continue
+
+                for future in done:
+                    page = inflight.pop(future)
+                    batch = future.result()
+                    pages[page] = batch
+                    LOG.debug("Fetched page %d: %d transactions", page, len(batch))
+                    if len(batch) < page_size:
+                        terminal_page = min(terminal_page, page)
+
+                # Cancel speculative pages now known to be beyond the end.
+                for future, page in list(inflight.items()):
+                    if page > terminal_page and future.cancel():
+                        inflight.pop(future)
+
+                submit_available()
+        except BaseException:
+            for future in inflight:
+                future.cancel()
+            executor.shutdown(wait=True, cancel_futures=True)
+            raise
+        else:
+            executor.shutdown(wait=True)
+
+        return pages, terminal_page
+
+    def get_transactions(
+        self,
+        address: str,
+        limit: int,
+        end_block: int,
+    ) -> list[dict[str, Any]]:
+        if limit <= 0:
+            return []
+
+        # Etherscan's `page` is relative to `offset`; `offset` must stay constant
+        # across all pages. Shrinking only the final offset shifts page boundaries.
+        page_size = min(self.settings.page_size, limit)
+        page_count = math.ceil(limit / page_size)
+        pages, terminal_page = self._fetch_pages_bounded(
+            address,
+            page_count,
+            page_size,
+            end_block,
+        )
 
         ordered: list[dict[str, Any]] = []
         seen: set[str] = set()
-        previous_block: int | None = None
+        previous_order_key: tuple[int, int] | None = None
 
-        for page in range(1, page_count + 1):
+        for page in range(1, min(page_count, terminal_page) + 1):
             batch = pages.get(page)
             if batch is None:
                 raise APIError(f"Transaction page {page} was not fetched")
@@ -520,18 +681,23 @@ class EtherscanClient:
             for raw_tx in batch:
                 tx = validate_transaction(raw_tx, page=page, end_block=end_block)
                 tx_hash = str(tx["hash"]).lower()
-                block_number = int(str(tx["blockNumber"]))
+                order_key = (
+                    int(str(tx["blockNumber"])),
+                    int(str(tx["transactionIndex"])),
+                )
 
-                if previous_block is not None and block_number > previous_block:
+                if previous_order_key is not None and order_key > previous_order_key:
                     raise APIError(
-                        f"Transaction page {page} is not sorted descending by block: "
-                        f"{block_number} followed {previous_block}"
+                        "Transaction pagination is not globally sorted descending: "
+                        f"page {page} has order key {order_key} after {previous_order_key}"
                     )
-                previous_block = block_number
+                previous_order_key = order_key
 
                 if tx_hash in seen:
-                    LOG.debug("Duplicate transaction skipped: %s", tx_hash)
-                    continue
+                    raise APIError(
+                        "Duplicate transaction encountered across paginated results: "
+                        f"{tx_hash}. Refusing to silently hide unstable pagination."
+                    )
 
                 seen.add(tx_hash)
                 ordered.append(tx)
@@ -545,8 +711,10 @@ class EtherscanClient:
 
 
 def decimal_strict(value: Any, field: str) -> Decimal:
+    if value is None or isinstance(value, bool):
+        raise APIError(f"Invalid numeric value for {field}: {value!r}")
     try:
-        result = Decimal(str(value))
+        result = Decimal(str(value).strip())
     except (InvalidOperation, TypeError, ValueError) as exc:
         raise APIError(f"Invalid numeric value for {field}: {value!r}") from exc
     if not result.is_finite():
@@ -555,81 +723,109 @@ def decimal_strict(value: Any, field: str) -> Decimal:
 
 
 def int_strict(value: Any, field: str, *, minimum: int = 0) -> int:
-    try:
-        number = int(str(value))
-    except (TypeError, ValueError) as exc:
-        raise APIError(f"Invalid integer value for {field}: {value!r}") from exc
+    if value is None or isinstance(value, bool):
+        raise APIError(f"Invalid integer value for {field}: {value!r}")
+    text = str(value).strip()
+    if not DECIMAL_INTEGER_RE.fullmatch(text):
+        raise APIError(f"Invalid decimal integer value for {field}: {value!r}")
+    number = int(text)
     if number < minimum:
         raise APIError(f"{field} must be >= {minimum}: {value!r}")
     return number
 
 
-def validate_optional_evm_address(value: Any, field: str) -> str:
-    text = str(value or "").strip().lower()
-    # Contract creation legitimately has an empty `to` field.
-    if text == "" and field == "to":
-        return text
+def require_field(tx: Mapping[str, Any], field: str, tx_hash: str) -> Any:
+    if field not in tx:
+        raise APIError(f"Transaction {tx_hash} is missing required field {field!r}")
+    return tx[field]
+
+
+def validate_evm_address(value: Any, field: str, *, allow_empty: bool = False) -> str:
+    text = str(value if value is not None else "").strip().lower()
+    if allow_empty and text == "":
+        return ""
     if not ADDRESS_RE.fullmatch(text):
         raise APIError(f"Invalid {field} address: {value!r}")
     return text
 
 
-def validate_transaction(tx: Mapping[str, Any], *, page: int, end_block: int) -> dict[str, Any]:
-    tx_hash = str(tx.get("hash", "")).lower()
+def validate_transaction(
+    tx: Mapping[str, Any],
+    *,
+    page: int,
+    end_block: int,
+) -> dict[str, Any]:
+    tx_hash = str(tx.get("hash", "")).strip().lower()
     if not TX_HASH_RE.fullmatch(tx_hash):
         raise APIError(f"Invalid transaction hash on page {page}: {tx.get('hash')!r}")
 
-    block_number = int_strict(tx.get("blockNumber"), f"blockNumber for {tx_hash}")
+    normalized = dict(tx)
+    normalized["hash"] = tx_hash
+
+    for field in REQUIRED_TX_INTEGER_FIELDS:
+        raw = require_field(tx, field, tx_hash)
+        value = int_strict(raw, f"{field} for {tx_hash}")
+        normalized[field] = str(value)
+
+    block_number = int(normalized["blockNumber"])
     if block_number > end_block:
         raise APIError(
-            f"Transaction {tx_hash} is outside snapshot block {end_block}: block={block_number}"
+            f"Transaction {tx_hash} is outside snapshot block {end_block}: "
+            f"block={block_number}"
         )
 
-    # Validate every field used by accounting/export. Returning a shallow copy
-    # keeps the original API shape while guaranteeing downstream calculations
-    # cannot silently turn malformed values into zero.
-    int_strict(tx.get("timeStamp"), f"timeStamp for {tx_hash}")
-    validate_optional_evm_address(tx.get("from"), "from")
-    validate_optional_evm_address(tx.get("to"), "to")
-    for field in ("value", "gas", "gasPrice", "gasUsed", "nonce", "confirmations"):
-        int_strict(tx.get(field, "0"), f"{field} for {tx_hash}")
+    timestamp = int(normalized["timeStamp"])
+    try:
+        datetime.fromtimestamp(timestamp, tz=timezone.utc)
+    except (ValueError, OverflowError, OSError) as exc:
+        raise APIError(f"Invalid Unix timestamp for {tx_hash}: {timestamp}") from exc
 
-    is_error = str(tx.get("isError", "0"))
-    receipt = str(tx.get("txreceipt_status", "1"))
+    normalized["from"] = validate_evm_address(
+        require_field(tx, "from", tx_hash),
+        "from",
+    )
+    normalized["to"] = validate_evm_address(
+        tx.get("to", ""),
+        "to",
+        allow_empty=True,
+    )
+
+    is_error = str(require_field(tx, "isError", tx_hash)).strip()
+    receipt = str(tx.get("txreceipt_status", "")).strip()
     if is_error not in {"0", "1"}:
         raise APIError(f"Invalid isError for {tx_hash}: {is_error!r}")
     if receipt not in {"", "0", "1"}:
         raise APIError(f"Invalid txreceipt_status for {tx_hash}: {receipt!r}")
+    normalized["isError"] = is_error
+    normalized["txreceipt_status"] = receipt
 
-    return dict(tx)
+    method_id = str(tx.get("methodId", "")).strip()
+    if method_id and not METHOD_ID_RE.fullmatch(method_id):
+        raise APIError(f"Invalid methodId for {tx_hash}: {method_id!r}")
+    normalized["methodId"] = method_id
+    normalized["functionName"] = str(tx.get("functionName") or "")
 
-
-def safe_decimal(value: Any) -> Decimal:
-    try:
-        result = Decimal(str(value))
-        return result if result.is_finite() else Decimal(0)
-    except (InvalidOperation, TypeError, ValueError):
-        return Decimal(0)
-
-
-def wei_to_native(value: Any) -> Decimal:
-    return safe_decimal(value) / WEI_PER_COIN
+    return normalized
 
 
 def wei_to_native_strict(value: Any, field: str) -> Decimal:
-    return decimal_strict(value, field) / WEI_PER_COIN
+    wei = int_strict(value, field)
+    return Decimal(wei) / WEI_PER_COIN
 
 
 def format_decimal(value: Decimal, places: int = 8) -> str:
+    if not 0 <= places <= 50:
+        raise ValueError("places must be in [0, 50]")
     quantum = Decimal(1).scaleb(-places)
     return format(value.quantize(quantum, rounding=ROUND_DOWN), "f")
 
 
-def iso_utc(timestamp: Any) -> str:
+def iso_utc_strict(timestamp: Any, field: str = "timeStamp") -> str:
+    value = int_strict(timestamp, field)
     try:
-        return datetime.fromtimestamp(int(timestamp), tz=timezone.utc).isoformat()
-    except (TypeError, ValueError, OverflowError, OSError):
-        return ""
+        return datetime.fromtimestamp(value, tz=timezone.utc).isoformat()
+    except (TypeError, ValueError, OverflowError, OSError) as exc:
+        raise APIError(f"Invalid Unix timestamp for {field}: {timestamp!r}") from exc
 
 
 def validate_address(address: str) -> str:
@@ -639,14 +835,25 @@ def validate_address(address: str) -> str:
     return normalized.lower()
 
 
+def normalize_symbol(symbol: str) -> str:
+    normalized = symbol.strip().upper()
+    if not SYMBOL_RE.fullmatch(normalized):
+        raise ValidationError(
+            "--symbol must be 1-16 characters using A-Z, 0-9, '.', '_' or '-'"
+        )
+    return normalized
+
+
 def transaction_succeeded(tx: Mapping[str, Any]) -> bool:
-    return str(tx.get("isError", "0")) != "1" and str(tx.get("txreceipt_status", "1")) != "0"
+    return str(tx.get("isError", "0")) != "1" and str(
+        tx.get("txreceipt_status", "1")
+    ) != "0"
 
 
 def transaction_fee_native(tx: Mapping[str, Any]) -> Decimal:
-    gas_used = decimal_strict(tx.get("gasUsed"), "gasUsed")
-    gas_price = decimal_strict(tx.get("gasPrice"), "gasPrice")
-    return (gas_used * gas_price) / WEI_PER_COIN
+    gas_used = int_strict(tx.get("gasUsed"), "gasUsed")
+    gas_price = int_strict(tx.get("gasPrice"), "gasPrice")
+    return (Decimal(gas_used) * Decimal(gas_price)) / WEI_PER_COIN
 
 
 def transaction_direction(tx: Mapping[str, Any], address: str) -> str:
@@ -681,17 +888,29 @@ def calculate_stats(txs: Sequence[Mapping[str, Any]], address: str) -> TxStats:
         elif succeeded and tx_from == address:
             sent += value
 
+        # Failed outbound transactions still consume gas.
         if tx_from == address:
             fees += transaction_fee_native(tx)
 
     return TxStats(received, sent, fees, successful, failed, self_transfers)
 
 
-def load_existing_keys(path: Path, chain_id_filter: str | None = None) -> set[tuple[str, str]]:
-    if not path.exists() or path.stat().st_size == 0:
+def load_existing_candidate_hashes(
+    path: Path,
+    *,
+    chain_id: str,
+    candidate_hashes: set[str],
+) -> set[str]:
+    """Return only candidate hashes already present in CSV.
+
+    Memory usage is bounded by the number of transactions currently being
+    appended instead of the size of the historical CSV.
+    """
+
+    if not candidate_hashes or not path.exists() or path.stat().st_size == 0:
         return set()
 
-    keys: set[tuple[str, str]] = set()
+    found: set[str] = set()
     try:
         with path.open("r", encoding="utf-8-sig", newline="") as handle:
             reader = csv.DictReader(handle)
@@ -704,30 +923,40 @@ def load_existing_keys(path: Path, chain_id_filter: str | None = None) -> set[tu
                 )
 
             for row_number, row in enumerate(reader, start=2):
-                chain_id = str(row.get("chain_id", "")).strip()
-                tx_hash = str(row.get("hash", "")).lower()
-                if not chain_id.isdigit() or not TX_HASH_RE.fullmatch(tx_hash):
+                row_chain_id = str(row.get("chain_id", "")).strip()
+                tx_hash = str(row.get("hash", "")).strip().lower()
+                if not row_chain_id.isdigit() or not TX_HASH_RE.fullmatch(tx_hash):
                     LOG.warning("Ignoring malformed CSV row %d in %s", row_number, path)
                     continue
-                if chain_id_filter is None or chain_id == chain_id_filter:
-                    keys.add((chain_id, tx_hash))
+                if row_chain_id == chain_id and tx_hash in candidate_hashes:
+                    found.add(tx_hash)
+                    if found == candidate_hashes:
+                        break
     except (OSError, csv.Error) as exc:
         raise AppError(f"Cannot read existing CSV {path}: {exc}") from exc
 
-    return keys
+    return found
 
 
-def tx_to_csv_row(tx: Mapping[str, Any], *, address: str, settings: Settings) -> dict[str, Any]:
+def tx_to_csv_row(
+    tx: Mapping[str, Any],
+    *,
+    address: str,
+    settings: Settings,
+) -> dict[str, Any]:
     return {
         "chain_id": settings.chain_id,
-        "hash": tx.get("hash", ""),
+        "hash": str(tx.get("hash", "")).lower(),
         "blockNumber": tx.get("blockNumber", ""),
-        "timeStamp": iso_utc(tx.get("timeStamp")),
+        "timeStamp": iso_utc_strict(tx.get("timeStamp"), "timeStamp"),
         "from": tx.get("from", ""),
         "to": tx.get("to", ""),
         "direction": transaction_direction(tx, address),
         "status": "success" if transaction_succeeded(tx) else "failed",
-        "value_native": format_decimal(wei_to_native(tx.get("value")), 18),
+        "value_native": format_decimal(
+            wei_to_native_strict(tx.get("value"), "value"),
+            18,
+        ),
         "native_symbol": settings.native_symbol,
         "gas": tx.get("gas", ""),
         "gasPrice": tx.get("gasPrice", ""),
@@ -742,47 +971,107 @@ def tx_to_csv_row(tx: Mapping[str, Any], *, address: str, settings: Settings) ->
     }
 
 
-def append_csv(path: Path, txs: Iterable[Mapping[str, Any]], *, address: str, settings: Settings) -> int:
+def append_csv(
+    path: Path,
+    txs: Iterable[Mapping[str, Any]],
+    *,
+    address: str,
+    settings: Settings,
+) -> int:
     path = path.expanduser().resolve()
     path.parent.mkdir(parents=True, exist_ok=True)
-    existing = load_existing_keys(path, settings.chain_id)
+
+    tx_list = list(txs)
+    candidate_hashes: set[str] = set()
+    for tx in tx_list:
+        tx_hash = str(tx.get("hash", "")).strip().lower()
+        if not TX_HASH_RE.fullmatch(tx_hash):
+            raise APIError(f"Cannot export invalid transaction hash: {tx.get('hash')!r}")
+        if tx_hash in candidate_hashes:
+            raise APIError(f"Duplicate transaction in export batch: {tx_hash}")
+        candidate_hashes.add(tx_hash)
+
+    existing_hashes = load_existing_candidate_hashes(
+        path,
+        chain_id=settings.chain_id,
+        candidate_hashes=candidate_hashes,
+    )
     needs_header = not path.exists() or path.stat().st_size == 0
     written = 0
+
     try:
         with path.open("a", encoding="utf-8", newline="", buffering=1024 * 1024) as handle:
-            writer = csv.DictWriter(handle, fieldnames=CSV_FIELDS, extrasaction="ignore")
+            writer = csv.DictWriter(handle, fieldnames=CSV_FIELDS, extrasaction="raise")
             if needs_header:
                 writer.writeheader()
-            for tx in txs:
-                tx_hash = str(tx.get("hash", "")).lower()
-                key = (settings.chain_id, tx_hash)
-                if not TX_HASH_RE.fullmatch(tx_hash) or key in existing:
+            for tx in tx_list:
+                tx_hash = str(tx["hash"]).lower()
+                if tx_hash in existing_hashes:
                     continue
                 writer.writerow(tx_to_csv_row(tx, address=address, settings=settings))
-                existing.add(key)
+                existing_hashes.add(tx_hash)
                 written += 1
             handle.flush()
             os.fsync(handle.fileno())
-    except OSError as exc:
+    except (OSError, csv.Error) as exc:
         raise AppError(f"Cannot write CSV {path}: {exc}") from exc
+
     return written
 
 
-def summary_dict(*, address: str, balance: Decimal, balance_block: int, price_usd: Decimal | None, txs: Sequence[Mapping[str, Any]], stats: TxStats, elapsed: float, settings: Settings, snapshot_block: int) -> dict[str, Any]:
+def _transaction_range(txs: Sequence[Mapping[str, Any]]) -> dict[str, Any] | None:
+    if not txs:
+        return None
+    newest = txs[0]
+    oldest = txs[-1]
+    return {
+        "newest_block": int_strict(newest.get("blockNumber"), "newest blockNumber"),
+        "newest_time_utc": iso_utc_strict(newest.get("timeStamp"), "newest timeStamp"),
+        "oldest_block": int_strict(oldest.get("blockNumber"), "oldest blockNumber"),
+        "oldest_time_utc": iso_utc_strict(oldest.get("timeStamp"), "oldest timeStamp"),
+    }
+
+
+def summary_dict(
+    *,
+    address: str,
+    balance: Decimal,
+    balance_block: int,
+    balance_source: str,
+    price_usd: Decimal | None,
+    txs: Sequence[Mapping[str, Any]],
+    requested_count: int,
+    stats: TxStats,
+    elapsed: float,
+    settings: Settings,
+    snapshot_block: int,
+    latest_block: int,
+) -> dict[str, Any]:
+    stats_dict = {
+        key: str(value) if isinstance(value, Decimal) else value
+        for key, value in {**asdict(stats), "net_flow": stats.net_flow}.items()
+    }
     result: dict[str, Any] = {
         "address": address,
         "chain_id": settings.chain_id,
         "native_symbol": settings.native_symbol,
+        "latest_block_at_start": latest_block,
         "snapshot_block": snapshot_block,
         "balance_block": balance_block,
+        "balance_source": balance_source,
+        "balance_matches_snapshot": balance_block == snapshot_block,
         "balance": str(balance),
         "transactions": len(txs),
-        "stats": {**asdict(stats), "net_flow": stats.net_flow},
+        "requested_transactions": requested_count,
+        "transaction_limit_reached": len(txs) >= requested_count,
+        "transaction_range": _transaction_range(txs),
+        "stats_scope": "sampled normal transactions only; excludes internal/token transfers",
+        "stats": stats_dict,
         "elapsed_seconds": round(elapsed, 3),
     }
-    result["stats"] = {key: str(value) if isinstance(value, Decimal) else value for key, value in result["stats"].items()}
     if price_usd is not None:
         result["price_usd"] = str(price_usd)
+        result["price_scope"] = "current ETH/USD price, not historical at snapshot_block"
         result["balance_usd"] = str(balance * price_usd)
     return result
 
@@ -790,24 +1079,93 @@ def summary_dict(*, address: str, balance: Decimal, balance_block: int, price_us
 def print_summary(summary: Mapping[str, Any]) -> None:
     stats = summary["stats"]
     symbol = summary["native_symbol"]
-    LOG.info("-" * 68)
-    LOG.info("Address            : %s", summary["address"])
-    LOG.info("Chain ID           : %s", summary["chain_id"])
-    LOG.info("Snapshot block     : %s", summary["snapshot_block"])
-    LOG.info("Balance block      : %s", summary["balance_block"])
-    LOG.info("Balance            : %s %s", format_decimal(Decimal(summary["balance"])), symbol)
+    LOG.info("-" * 72)
+    LOG.info("Address             : %s", summary["address"])
+    LOG.info("Chain ID            : %s", summary["chain_id"])
+    LOG.info("Latest block(start) : %s", summary["latest_block_at_start"])
+    LOG.info("Snapshot block      : %s", summary["snapshot_block"])
+    LOG.info(
+        "Balance block       : %s (%s)",
+        summary["balance_block"],
+        summary["balance_source"],
+    )
+    LOG.info(
+        "Balance             : %s %s",
+        format_decimal(Decimal(str(summary["balance"]))),
+        symbol,
+    )
     if "price_usd" in summary:
-        LOG.info("%s price          : $%s", symbol, format_decimal(Decimal(summary["price_usd"]), 2))
-        LOG.info("Balance value      : ~$%s", format_decimal(Decimal(summary["balance_usd"]), 2))
-    LOG.info("Transactions       : %d", summary["transactions"])
+        LOG.info(
+            "%s price           : $%s (current)",
+            symbol,
+            format_decimal(Decimal(str(summary["price_usd"])), 2),
+        )
+        LOG.info(
+            "Balance value       : ~$%s",
+            format_decimal(Decimal(str(summary["balance_usd"])), 2),
+        )
+    LOG.info(
+        "Transactions        : %d / requested %d",
+        summary["transactions"],
+        summary["requested_transactions"],
+    )
     LOG.info("Successful / failed: %s / %s", stats["successful"], stats["failed"])
-    LOG.info("Self-transfers     : %s", stats["self_transfers"])
-    LOG.info("Total received     : %s %s", format_decimal(Decimal(stats["total_received"])), symbol)
-    LOG.info("Total sent         : %s %s", format_decimal(Decimal(stats["total_sent"])), symbol)
-    LOG.info("Network fees       : %s %s", format_decimal(Decimal(stats["total_fees"])), symbol)
-    LOG.info("Net sampled flow   : %s %s", format_decimal(Decimal(stats["net_flow"])), symbol)
-    LOG.info("Execution time     : %.2fs", summary["elapsed_seconds"])
-    LOG.info("-" * 68)
+    LOG.info("Self-transfers      : %s", stats["self_transfers"])
+    LOG.info(
+        "Total received      : %s %s",
+        format_decimal(Decimal(stats["total_received"])),
+        symbol,
+    )
+    LOG.info(
+        "Total sent          : %s %s",
+        format_decimal(Decimal(stats["total_sent"])),
+        symbol,
+    )
+    LOG.info(
+        "Network fees        : %s %s",
+        format_decimal(Decimal(stats["total_fees"])),
+        symbol,
+    )
+    LOG.info(
+        "Net sampled flow    : %s %s",
+        format_decimal(Decimal(stats["net_flow"])),
+        symbol,
+    )
+    LOG.info("Execution time      : %.2fs", summary["elapsed_seconds"])
+    LOG.info("-" * 72)
+
+
+def resolve_balance(
+    client: EtherscanClient,
+    *,
+    address: str,
+    snapshot_block: int,
+    latest_block: int,
+    use_historical_balance: bool,
+) -> tuple[Decimal, int, str]:
+    distance = latest_block - snapshot_block
+    if distance < 0:
+        raise ValidationError("snapshot block cannot be above the latest block")
+
+    if distance < RECENT_BALANCE_BLOCK_WINDOW:
+        return client.get_balance(address, hex(snapshot_block)), snapshot_block, "recent-block"
+
+    if use_historical_balance:
+        return (
+            client.get_historical_balance(address, snapshot_block),
+            snapshot_block,
+            "historical-pro",
+        )
+
+    LOG.warning(
+        "Snapshot block %d is older than Etherscan's %d-block recent-balance window; "
+        "using latest balance at block %d. Use --historical-balance if your API plan "
+        "supports the PRO historical-balance endpoint.",
+        snapshot_block,
+        RECENT_BALANCE_BLOCK_WINDOW,
+        latest_block,
+    )
+    return client.get_balance(address, "latest"), latest_block, "latest-fallback"
 
 
 def run(args: argparse.Namespace, stop: StopController) -> None:
@@ -816,10 +1174,11 @@ def run(args: argparse.Namespace, stop: StopController) -> None:
     if not api_key:
         raise ValidationError("Provide --api-key or set ETHERSCAN_API_KEY")
 
+    symbol = normalize_symbol(args.symbol)
     settings = Settings(
         base_url=args.base_url,
         chain_id=str(args.chain_id),
-        native_symbol=args.symbol.upper(),
+        native_symbol=symbol,
         connect_timeout=args.connect_timeout,
         read_timeout=args.read_timeout,
         max_retries=args.retries,
@@ -829,8 +1188,9 @@ def run(args: argparse.Namespace, stop: StopController) -> None:
         requests_per_second=args.rps,
         page_size=args.page_size,
         workers=args.workers,
-        pool_size=max(args.pool_size, args.workers),
+        pool_size=args.pool_size,
     )
+    settings.validate()
 
     started = time.perf_counter()
     with EtherscanClient(api_key, settings, stop) as client:
@@ -841,29 +1201,21 @@ def run(args: argparse.Namespace, stop: StopController) -> None:
                 f"--end-block {snapshot_block} is above latest block {latest_block}"
             )
 
-        # Etherscan's normal balance endpoint supports a specific hex block only
-        # within the most recent 128 blocks. For older snapshots, keep the
-        # analyzer usable on free plans by reporting the latest balance and
-        # explicitly recording which block that balance belongs to.
-        if latest_block - snapshot_block <= 128:
-            balance_block = snapshot_block
-            balance = client.get_balance(address, hex(snapshot_block))
-        else:
-            balance_block = latest_block
-            LOG.warning(
-                "Snapshot block %d is older than Etherscan's recent-balance window; "
-                "using latest balance at block %d. Historical balance requires the "
-                "dedicated historical-balance endpoint.",
-                snapshot_block,
-                latest_block,
-            )
-            balance = client.get_balance(address, "latest")
+        balance, balance_block, balance_source = resolve_balance(
+            client,
+            address=address,
+            snapshot_block=snapshot_block,
+            latest_block=latest_block,
+            use_historical_balance=args.historical_balance,
+        )
+
         price_usd: Decimal | None = None
         if args.price_auto and settings.chain_id == "1" and settings.native_symbol == "ETH":
             try:
                 price_usd = client.get_eth_price()
             except APIError as exc:
                 LOG.warning("ETH/USD price is unavailable: %s", exc)
+
         txs = client.get_transactions(address, args.count, snapshot_block)
 
     stats = calculate_stats(txs, address)
@@ -871,13 +1223,17 @@ def run(args: argparse.Namespace, stop: StopController) -> None:
         address=address,
         balance=balance,
         balance_block=balance_block,
+        balance_source=balance_source,
         price_usd=price_usd,
         txs=txs,
+        requested_count=args.count,
         stats=stats,
         elapsed=time.perf_counter() - started,
         settings=settings,
         snapshot_block=snapshot_block,
+        latest_block=latest_block,
     )
+
     if args.json:
         print(json.dumps(summary, ensure_ascii=False, indent=2))
     else:
@@ -886,37 +1242,51 @@ def run(args: argparse.Namespace, stop: StopController) -> None:
     if args.csv:
         path = Path(args.csv)
         written = append_csv(path, txs, address=address, settings=settings)
-        LOG.info("CSV updated: +%d new rows -> %s", written, path.expanduser().resolve())
+        LOG.info(
+            "CSV updated: +%d new rows -> %s",
+            written,
+            path.expanduser().resolve(),
+        )
 
 
-def positive_int(value: str) -> int:
-    try:
-        number = int(value)
-    except ValueError as exc:
-        raise argparse.ArgumentTypeError("must be an integer") from exc
-    if number <= 0:
-        raise argparse.ArgumentTypeError("must be greater than zero")
-    return number
+def bounded_int(minimum: int, maximum: int | None = None):
+    def parse(value: str) -> int:
+        try:
+            number = int(value)
+        except ValueError as exc:
+            raise argparse.ArgumentTypeError("must be an integer") from exc
+        if number < minimum:
+            raise argparse.ArgumentTypeError(f"must be >= {minimum}")
+        if maximum is not None and number > maximum:
+            raise argparse.ArgumentTypeError(f"must be <= {maximum}")
+        return number
+
+    return parse
 
 
-def non_negative_int(value: str) -> int:
-    try:
-        number = int(value)
-    except ValueError as exc:
-        raise argparse.ArgumentTypeError("must be an integer") from exc
-    if number < 0:
-        raise argparse.ArgumentTypeError("must be zero or greater")
-    return number
+def finite_float(
+    *,
+    minimum: float | None = None,
+    maximum: float | None = None,
+    minimum_inclusive: bool = True,
+):
+    def parse(value: str) -> float:
+        try:
+            number = float(value)
+        except ValueError as exc:
+            raise argparse.ArgumentTypeError("must be a number") from exc
+        if not math.isfinite(number):
+            raise argparse.ArgumentTypeError("must be finite")
+        if minimum is not None:
+            invalid = number < minimum if minimum_inclusive else number <= minimum
+            if invalid:
+                operator = ">=" if minimum_inclusive else ">"
+                raise argparse.ArgumentTypeError(f"must be {operator} {minimum}")
+        if maximum is not None and number > maximum:
+            raise argparse.ArgumentTypeError(f"must be <= {maximum}")
+        return number
 
-
-def positive_float(value: str) -> float:
-    try:
-        number = float(value)
-    except ValueError as exc:
-        raise argparse.ArgumentTypeError("must be a number") from exc
-    if number <= 0:
-        raise argparse.ArgumentTypeError("must be greater than zero")
-    return number
+    return parse
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -925,25 +1295,113 @@ def build_parser() -> argparse.ArgumentParser:
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
     parser.add_argument("address", help="EVM wallet address")
-    parser.add_argument("--api-key", help="Etherscan API key (prefer ETHERSCAN_API_KEY)")
-    parser.add_argument("--chain-id", type=positive_int, default=1, help="EVM chain ID")
-    parser.add_argument("--symbol", default="ETH", help="native currency symbol, e.g. ETH, BNB, POL")
-    parser.add_argument("--count", type=positive_int, default=100, help="latest normal transactions")
-    parser.add_argument("--end-block", type=non_negative_int, help="fixed snapshot block; latest by default")
+    parser.add_argument(
+        "--api-key",
+        help="Etherscan API key (prefer ETHERSCAN_API_KEY to avoid process-list exposure)",
+    )
+    parser.add_argument(
+        "--chain-id",
+        type=bounded_int(1),
+        default=1,
+        help="EVM chain ID",
+    )
+    parser.add_argument(
+        "--symbol",
+        default="ETH",
+        help="native currency symbol, e.g. ETH, BNB, POL",
+    )
+    parser.add_argument(
+        "--count",
+        type=bounded_int(1),
+        default=100,
+        help="latest normal transactions to analyze",
+    )
+    parser.add_argument(
+        "--end-block",
+        type=bounded_int(0),
+        help="fixed snapshot block; latest by default",
+    )
+    parser.add_argument(
+        "--historical-balance",
+        action="store_true",
+        help=(
+            "use Etherscan's PRO historical-balance endpoint when --end-block is "
+            f"older than the recent {RECENT_BALANCE_BLOCK_WINDOW}-block window"
+        ),
+    )
     parser.add_argument("--csv", metavar="PATH", help="append new transactions to CSV")
-    parser.add_argument("--json", action="store_true", help="print machine-readable JSON summary")
-    parser.add_argument("--no-price-auto", dest="price_auto", action="store_false", help="disable automatic ETH/USD on chain 1")
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        help="print machine-readable JSON summary to stdout",
+    )
+    parser.add_argument(
+        "--no-price-auto",
+        dest="price_auto",
+        action="store_false",
+        help="disable automatic current ETH/USD lookup on Ethereum mainnet",
+    )
     parser.set_defaults(price_auto=True)
-    parser.add_argument("--workers", type=positive_int, default=3, help="parallel page requests")
-    parser.add_argument("--pool-size", type=positive_int, default=8, help="HTTP connection pool size")
-    parser.add_argument("--page-size", type=positive_int, default=1000, help="records per request (max 1000)")
-    parser.add_argument("--rps", type=positive_float, default=2.8, help="global requests per second")
-    parser.add_argument("--retries", type=positive_int, default=7, help="attempts per request")
-    parser.add_argument("--backoff-base", type=positive_float, default=1.0, help="initial retry backoff seconds")
-    parser.add_argument("--backoff-max", type=positive_float, default=30.0, help="maximum retry/backoff seconds")
-    parser.add_argument("--jitter", type=float, default=0.25, help="backoff jitter fraction in [0, 1]")
-    parser.add_argument("--connect-timeout", type=positive_float, default=5.0)
-    parser.add_argument("--read-timeout", type=positive_float, default=25.0)
+    parser.add_argument(
+        "--workers",
+        type=bounded_int(1, 32),
+        default=3,
+        help="parallel transaction-page requests",
+    )
+    parser.add_argument(
+        "--pool-size",
+        type=bounded_int(1, 256),
+        default=8,
+        help="HTTP connection pool size",
+    )
+    parser.add_argument(
+        "--page-size",
+        type=bounded_int(1, 1000),
+        default=1000,
+        help="records per transaction request",
+    )
+    parser.add_argument(
+        "--rps",
+        type=finite_float(minimum=0.0, maximum=30.0, minimum_inclusive=False),
+        default=2.8,
+        help="global requests per second",
+    )
+    parser.add_argument(
+        "--retries",
+        type=bounded_int(1, 20),
+        default=7,
+        help="attempts per request",
+    )
+    parser.add_argument(
+        "--backoff-base",
+        type=finite_float(minimum=0.0, minimum_inclusive=False),
+        default=1.0,
+        help="initial retry backoff seconds",
+    )
+    parser.add_argument(
+        "--backoff-max",
+        type=finite_float(minimum=0.0, minimum_inclusive=False),
+        default=30.0,
+        help="maximum exponential backoff seconds",
+    )
+    parser.add_argument(
+        "--jitter",
+        type=finite_float(minimum=0.0, maximum=1.0),
+        default=0.25,
+        help="backoff jitter fraction",
+    )
+    parser.add_argument(
+        "--connect-timeout",
+        type=finite_float(minimum=0.0, minimum_inclusive=False),
+        default=5.0,
+        help="HTTP connect timeout seconds",
+    )
+    parser.add_argument(
+        "--read-timeout",
+        type=finite_float(minimum=0.0, minimum_inclusive=False),
+        default=25.0,
+        help="HTTP read timeout seconds",
+    )
     parser.add_argument("--base-url", default=DEFAULT_BASE_URL, help=argparse.SUPPRESS)
     parser.add_argument("--verbose", action="store_true", help="enable debug logging")
     return parser
@@ -957,18 +1415,7 @@ def main() -> int:
         format="%(asctime)s | %(levelname)-8s | %(message)s",
         datefmt="%H:%M:%S",
     )
-    if args.page_size > 1000:
-        parser.error("--page-size cannot exceed 1000")
-    if args.workers > 32:
-        parser.error("--workers cannot exceed 32")
-    if args.rps > 30:
-        parser.error("--rps cannot exceed 30")
-    if args.retries > 20:
-        parser.error("--retries cannot exceed 20")
-    if args.pool_size > 256:
-        parser.error("--pool-size cannot exceed 256")
-    if not 0 <= args.jitter <= 1:
-        parser.error("--jitter must be in [0, 1]")
+
     if args.backoff_base > args.backoff_max:
         parser.error("--backoff-base cannot exceed --backoff-max")
 
