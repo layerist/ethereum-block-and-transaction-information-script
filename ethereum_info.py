@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Etherscan Wallet Analyzer v8
+Etherscan Wallet Analyzer v8.1
 
 A defensive, snapshot-aware analyzer for EVM normal transactions through
 Etherscan API V2.
@@ -12,7 +12,7 @@ Highlights:
 - adaptive retry/backoff with Retry-After support and API-key redaction
 - thread-local HTTP sessions recreated after transport failures
 - correct recent-block balance lookup plus optional PRO historical balance
-- memory-bounded CSV deduplication against only hashes being appended
+- memory-bounded CSV deduplication with prevalidated, safe export rows
 - explicit sampled-flow semantics, JSON output, and graceful interruption
 
 Python: 3.10+
@@ -44,7 +44,7 @@ from urllib.parse import urlparse
 import requests
 from requests.adapters import HTTPAdapter
 
-getcontext().prec = 80
+getcontext().prec = 180
 
 LOG = logging.getLogger("etherscan_wallet_analyzer")
 ADDRESS_RE = re.compile(r"^0x[a-fA-F0-9]{40}$")
@@ -54,6 +54,7 @@ DECIMAL_INTEGER_RE = re.compile(r"^(?:0|[1-9][0-9]*)$")
 SYMBOL_RE = re.compile(r"^[A-Z0-9][A-Z0-9._-]{0,15}$")
 METHOD_ID_RE = re.compile(r"^(?:0x|0x[a-fA-F0-9]{8})$")
 WEI_PER_COIN = Decimal("1000000000000000000")
+MAX_EVM_INTEGER = (1 << 256) - 1
 DEFAULT_BASE_URL = "https://api.etherscan.io/v2/api"
 RECENT_BALANCE_BLOCK_WINDOW = 128
 
@@ -130,15 +131,28 @@ class Settings:
     pool_size: int = 8
 
     def validate(self) -> None:
-        parsed = urlparse(self.base_url)
-        if parsed.scheme != "https" or not parsed.netloc:
+        try:
+            parsed = urlparse(self.base_url)
+            hostname = parsed.hostname
+        except ValueError as exc:
+            raise ValidationError("base_url must be a valid HTTPS URL") from exc
+        if parsed.scheme != "https" or not hostname:
             raise ValidationError("base_url must be a valid HTTPS URL")
         if parsed.username is not None or parsed.password is not None:
             raise ValidationError("base_url must not contain credentials")
-        if parsed.fragment:
-            raise ValidationError("base_url must not contain a URL fragment")
-        if not self.chain_id.isdigit() or int(self.chain_id) <= 0:
-            raise ValidationError("chain_id must be a positive integer")
+        if parsed.fragment or parsed.query:
+            raise ValidationError("base_url must not contain a query or URL fragment")
+        try:
+            if parsed.port is not None and parsed.port <= 0:
+                raise ValidationError("base_url must contain a valid port")
+        except ValueError as exc:
+            raise ValidationError("base_url must contain a valid port") from exc
+        if (
+            not DECIMAL_INTEGER_RE.fullmatch(self.chain_id)
+            or len(self.chain_id) > 78
+            or not 0 < int(self.chain_id) <= MAX_EVM_INTEGER
+        ):
+            raise ValidationError("chain_id must be a positive EVM integer")
         if not SYMBOL_RE.fullmatch(self.native_symbol):
             raise ValidationError(
                 "native_symbol must be 1-16 characters using A-Z, 0-9, '.', '_' or '-'"
@@ -193,17 +207,15 @@ class StopController:
     def __init__(self) -> None:
         self.event = threading.Event()
         self._signal_count = 0
-        self._lock = threading.Lock()
 
     def request_stop(self, *_: object) -> None:
-        with self._lock:
-            self._signal_count += 1
-            count = self._signal_count
-        self.event.set()
-        if count == 1:
-            LOG.warning("Interrupt received; cancelling pending work...")
-        else:
+        # Python invokes signal handlers on the main thread. Avoid acquiring a
+        # non-reentrant lock when an additional signal interrupts this handler.
+        self._signal_count += 1
+        if self._signal_count > 1:
             raise KeyboardInterrupt
+        self.event.set()
+        LOG.warning("Interrupt received; cancelling pending work...")
 
     def raise_if_set(self) -> None:
         if self.event.is_set():
@@ -237,9 +249,15 @@ class Pacer:
                     return
             stop.wait(min(wait_for, 0.25))
 
-    def penalize(self) -> None:
+    def penalize(self, retry_after: float | None = None) -> None:
         with self._lock:
             self._extra_delay = min(max(self._extra_delay * 1.75, 0.25), 5.0)
+            if retry_after is not None:
+                # A server-wide cooldown must apply to all worker threads.
+                cooldown = min(retry_after, 300.0)
+                self._next_allowed = max(
+                    self._next_allowed, time.monotonic() + cooldown
+                )
 
     def reward(self) -> None:
         with self._lock:
@@ -285,7 +303,7 @@ class EtherscanClient:
         session.mount("https://", adapter)
         session.headers.update(
             {
-                "User-Agent": "Etherscan-Wallet-Analyzer/8.0",
+                "User-Agent": "Etherscan-Wallet-Analyzer/8.1",
                 "Accept": "application/json",
             }
         )
@@ -309,6 +327,8 @@ class EtherscanClient:
             return
         try:
             session.close()
+        except Exception:
+            LOG.debug("Ignoring discarded session close failure", exc_info=True)
         finally:
             self._local.session = None
             with self._sessions_lock:
@@ -396,7 +416,7 @@ class EtherscanClient:
         if self.api_key:
             text = text.replace(self.api_key, "<redacted>")
         text = re.sub(
-            r"(?i)(apikey(?:%3[dD]|=))[^&\\s]+",
+            r"(?i)(apikey(?:%3[dD]|=))[^&\s]+",
             r"\1<redacted>",
             text,
         )
@@ -486,7 +506,8 @@ class EtherscanClient:
                 raise
             except RateLimitError as exc:
                 last_error = exc
-                self.pacer.penalize()
+                retry_after = self._retry_after(response)
+                self.pacer.penalize(retry_after)
                 LOG.warning(
                     "Rate limited (attempt %d/%d): %s",
                     attempt + 1,
@@ -494,7 +515,7 @@ class EtherscanClient:
                     self._redact(exc),
                 )
                 if attempt + 1 < self.settings.max_retries:
-                    self._sleep_backoff(attempt, self._retry_after(response))
+                    self._sleep_backoff(attempt, retry_after)
             except (requests.Timeout, requests.ConnectionError, RetryableAPIError) as exc:
                 last_error = exc
                 if isinstance(exc, (requests.Timeout, requests.ConnectionError)):
@@ -518,7 +539,11 @@ class EtherscanClient:
     def get_latest_block(self) -> int:
         data = self.request({"module": "proxy", "action": "eth_blockNumber"})
         result = data.get("result")
-        if not isinstance(result, str) or not HEX_QUANTITY_RE.fullmatch(result):
+        if (
+            not isinstance(result, str)
+            or not HEX_QUANTITY_RE.fullmatch(result)
+            or len(result) > 66
+        ):
             raise APIError(f"Unexpected latest block response: {result!r}")
         return int(result, 16)
 
@@ -671,6 +696,15 @@ class EtherscanClient:
         seen: set[str] = set()
         previous_order_key: tuple[int, int] | None = None
 
+        # Concurrent speculative requests must not hide inconsistent paging:
+        # if one page is short, no later fetched page may contain records.
+        for page, batch in pages.items():
+            if page > terminal_page and batch:
+                raise APIError(
+                    f"Transaction page {page} has records after short page "
+                    f"{terminal_page}; inconsistent pagination"
+                )
+
         for page in range(1, min(page_count, terminal_page) + 1):
             batch = pages.get(page)
             if batch is None:
@@ -686,9 +720,9 @@ class EtherscanClient:
                     int(str(tx["transactionIndex"])),
                 )
 
-                if previous_order_key is not None and order_key > previous_order_key:
+                if previous_order_key is not None and order_key >= previous_order_key:
                     raise APIError(
-                        "Transaction pagination is not globally sorted descending: "
+                        "Transaction pagination has repeated or out-of-order positions: "
                         f"page {page} has order key {order_key} after {previous_order_key}"
                     )
                 previous_order_key = order_key
@@ -728,7 +762,13 @@ def int_strict(value: Any, field: str, *, minimum: int = 0) -> int:
     text = str(value).strip()
     if not DECIMAL_INTEGER_RE.fullmatch(text):
         raise APIError(f"Invalid decimal integer value for {field}: {value!r}")
+    # EVM integer quantities are uint256 at most. Bounding the input also
+    # avoids Python's enormous-integer parsing limit on malformed API data.
+    if len(text) > 78:
+        raise APIError(f"{field} exceeds the EVM uint256 range")
     number = int(text)
+    if number > MAX_EVM_INTEGER:
+        raise APIError(f"{field} exceeds the EVM uint256 range")
     if number < minimum:
         raise APIError(f"{field} must be >= {minimum}: {value!r}")
     return number
@@ -907,7 +947,7 @@ def load_existing_candidate_hashes(
     appended instead of the size of the historical CSV.
     """
 
-    if not candidate_hashes or not path.exists() or path.stat().st_size == 0:
+    if not path.exists() or path.stat().st_size == 0:
         return set()
 
     found: set[str] = set()
@@ -922,13 +962,21 @@ def load_existing_candidate_hashes(
                     f"Expected columns: {', '.join(CSV_FIELDS)}"
                 )
 
+            if not candidate_hashes:
+                return set()
+
             for row_number, row in enumerate(reader, start=2):
                 row_chain_id = str(row.get("chain_id", "")).strip()
                 tx_hash = str(row.get("hash", "")).strip().lower()
-                if not row_chain_id.isdigit() or not TX_HASH_RE.fullmatch(tx_hash):
-                    LOG.warning("Ignoring malformed CSV row %d in %s", row_number, path)
-                    continue
-                if row_chain_id == chain_id and tx_hash in candidate_hashes:
+                if (
+                    None in row
+                    or any(value is None for value in row.values())
+                    or not DECIMAL_INTEGER_RE.fullmatch(row_chain_id)
+                    or int(row_chain_id) <= 0
+                    or not TX_HASH_RE.fullmatch(tx_hash)
+                ):
+                    raise AppError(f"Malformed CSV row {row_number} in {path}")
+                if int(row_chain_id) == int(chain_id) and tx_hash in candidate_hashes:
                     found.add(tx_hash)
                     if found == candidate_hashes:
                         break
@@ -936,6 +984,12 @@ def load_existing_candidate_hashes(
         raise AppError(f"Cannot read existing CSV {path}: {exc}") from exc
 
     return found
+
+
+def csv_safe_text(value: Any) -> str:
+    """Prevent spreadsheet formula execution from untrusted API text."""
+    text = str(value if value is not None else "").replace("\x00", "")
+    return "'" + text if text.lstrip().startswith(("=", "+", "-", "@")) else text
 
 
 def tx_to_csv_row(
@@ -964,7 +1018,7 @@ def tx_to_csv_row(
         "fee_native": format_decimal(transaction_fee_native(tx), 18),
         "nonce": tx.get("nonce", ""),
         "methodId": tx.get("methodId", ""),
-        "functionName": tx.get("functionName", ""),
+        "functionName": csv_safe_text(tx.get("functionName", "")),
         "txreceipt_status": tx.get("txreceipt_status", ""),
         "isError": tx.get("isError", ""),
         "confirmations": tx.get("confirmations", ""),
@@ -979,44 +1033,55 @@ def append_csv(
     settings: Settings,
 ) -> int:
     path = path.expanduser().resolve()
-    path.parent.mkdir(parents=True, exist_ok=True)
 
-    tx_list = list(txs)
-    candidate_hashes: set[str] = set()
-    for tx in tx_list:
-        tx_hash = str(tx.get("hash", "")).strip().lower()
-        if not TX_HASH_RE.fullmatch(tx_hash):
-            raise APIError(f"Cannot export invalid transaction hash: {tx.get('hash')!r}")
-        if tx_hash in candidate_hashes:
+    # Validate and serialize everything before opening the output for writing.
+    # A malformed transaction cannot leave a half-exported CSV behind.
+    candidate_rows: dict[str, dict[str, Any]] = {}
+    for tx in txs:
+        if not isinstance(tx, Mapping):
+            raise APIError(f"Cannot export non-object transaction: {type(tx).__name__}")
+        validated = validate_transaction(tx, page=0, end_block=MAX_EVM_INTEGER)
+        tx_hash = validated["hash"]
+        if tx_hash in candidate_rows:
             raise APIError(f"Duplicate transaction in export batch: {tx_hash}")
-        candidate_hashes.add(tx_hash)
-
-    existing_hashes = load_existing_candidate_hashes(
-        path,
-        chain_id=settings.chain_id,
-        candidate_hashes=candidate_hashes,
-    )
-    needs_header = not path.exists() or path.stat().st_size == 0
-    written = 0
+        candidate_rows[tx_hash] = tx_to_csv_row(
+            validated, address=address, settings=settings
+        )
 
     try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        existing_hashes = load_existing_candidate_hashes(
+            path,
+            chain_id=settings.chain_id,
+            candidate_hashes=set(candidate_rows),
+        )
+        rows_to_write = [
+            row for tx_hash, row in candidate_rows.items() if tx_hash not in existing_hashes
+        ]
+        needs_header = not path.exists() or path.stat().st_size == 0
+        if not needs_header and not rows_to_write:
+            return 0
+
+        # An existing well-formed CSV may lack its optional final newline.
+        needs_separator = False
+        if not needs_header:
+            with path.open("rb") as handle:
+                handle.seek(-1, os.SEEK_END)
+                needs_separator = handle.read(1) not in (b"\n", b"\r")
+
         with path.open("a", encoding="utf-8", newline="", buffering=1024 * 1024) as handle:
             writer = csv.DictWriter(handle, fieldnames=CSV_FIELDS, extrasaction="raise")
             if needs_header:
                 writer.writeheader()
-            for tx in tx_list:
-                tx_hash = str(tx["hash"]).lower()
-                if tx_hash in existing_hashes:
-                    continue
-                writer.writerow(tx_to_csv_row(tx, address=address, settings=settings))
-                existing_hashes.add(tx_hash)
-                written += 1
+            elif needs_separator:
+                handle.write("\n")
+            writer.writerows(rows_to_write)
             handle.flush()
             os.fsync(handle.fileno())
-    except (OSError, csv.Error) as exc:
-        raise AppError(f"Cannot write CSV {path}: {exc}") from exc
+    except (OSError, csv.Error, UnicodeError) as exc:
+        raise AppError(f"Cannot update CSV {path}: {exc}") from exc
 
-    return written
+    return len(rows_to_write)
 
 
 def _transaction_range(txs: Sequence[Mapping[str, Any]]) -> dict[str, Any] | None:
@@ -1036,7 +1101,7 @@ def summary_dict(
     *,
     address: str,
     balance: Decimal,
-    balance_block: int,
+    balance_block: int | None,
     balance_source: str,
     price_usd: Decimal | None,
     txs: Sequence[Mapping[str, Any]],
@@ -1059,7 +1124,9 @@ def summary_dict(
         "snapshot_block": snapshot_block,
         "balance_block": balance_block,
         "balance_source": balance_source,
-        "balance_matches_snapshot": balance_block == snapshot_block,
+        "balance_matches_snapshot": (
+            balance_block is not None and balance_block == snapshot_block
+        ),
         "balance": str(balance),
         "transactions": len(txs),
         "requested_transactions": requested_count,
@@ -1142,7 +1209,7 @@ def resolve_balance(
     snapshot_block: int,
     latest_block: int,
     use_historical_balance: bool,
-) -> tuple[Decimal, int, str]:
+) -> tuple[Decimal, int | None, str]:
     distance = latest_block - snapshot_block
     if distance < 0:
         raise ValidationError("snapshot block cannot be above the latest block")
@@ -1159,13 +1226,14 @@ def resolve_balance(
 
     LOG.warning(
         "Snapshot block %d is older than Etherscan's %d-block recent-balance window; "
-        "using latest balance at block %d. Use --historical-balance if your API plan "
-        "supports the PRO historical-balance endpoint.",
+        "using a live latest balance (exact block unknown). Use "
+        "--historical-balance if your API plan supports the PRO endpoint.",
         snapshot_block,
         RECENT_BALANCE_BLOCK_WINDOW,
-        latest_block,
     )
-    return client.get_balance(address, "latest"), latest_block, "latest-fallback"
+    # A live `latest` query is not tied to the block sampled at startup.
+    # Never label this balance with a block number we did not actually query.
+    return client.get_balance(address, "latest"), None, "latest-fallback"
 
 
 def run(args: argparse.Namespace, stop: StopController) -> None:
@@ -1219,6 +1287,17 @@ def run(args: argparse.Namespace, stop: StopController) -> None:
         txs = client.get_transactions(address, args.count, snapshot_block)
 
     stats = calculate_stats(txs, address)
+
+    # Complete requested persistence before reporting success on stdout.
+    if args.csv:
+        path = Path(args.csv)
+        written = append_csv(path, txs, address=address, settings=settings)
+        LOG.info(
+            "CSV updated: +%d new rows -> %s",
+            written,
+            path.expanduser().resolve(),
+        )
+
     summary = summary_dict(
         address=address,
         balance=balance,
@@ -1238,15 +1317,6 @@ def run(args: argparse.Namespace, stop: StopController) -> None:
         print(json.dumps(summary, ensure_ascii=False, indent=2))
     else:
         print_summary(summary)
-
-    if args.csv:
-        path = Path(args.csv)
-        written = append_csv(path, txs, address=address, settings=settings)
-        LOG.info(
-            "CSV updated: +%d new rows -> %s",
-            written,
-            path.expanduser().resolve(),
-        )
 
 
 def bounded_int(minimum: int, maximum: int | None = None):
