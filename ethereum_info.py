@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Etherscan Wallet Analyzer v8.1
+Etherscan Wallet Analyzer v8.2
 
 A defensive, snapshot-aware analyzer for EVM normal transactions through
 Etherscan API V2.
@@ -12,7 +12,7 @@ Highlights:
 - adaptive retry/backoff with Retry-After support and API-key redaction
 - thread-local HTTP sessions recreated after transport failures
 - correct recent-block balance lookup plus optional PRO historical balance
-- memory-bounded CSV deduplication with prevalidated, safe export rows
+- memory-bounded CSV deduplication and atomic single-writer updates
 - explicit sampled-flow semantics, JSON output, and graceful interruption
 
 Python: 3.10+
@@ -30,21 +30,23 @@ import os
 import random
 import re
 import signal
+import stat
+import tempfile
 import threading
 import time
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
-from decimal import Decimal, InvalidOperation, ROUND_DOWN, getcontext
+from decimal import Context, Decimal, InvalidOperation, ROUND_DOWN, localcontext
 from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Sequence
-from urllib.parse import urlparse
+from urllib.parse import quote, quote_plus, urlparse
 
 import requests
 from requests.adapters import HTTPAdapter
 
-getcontext().prec = 180
+ACCOUNTING_CONTEXT = Context(prec=180)
 
 LOG = logging.getLogger("etherscan_wallet_analyzer")
 ADDRESS_RE = re.compile(r"^0x[a-fA-F0-9]{40}$")
@@ -92,6 +94,23 @@ REQUIRED_TX_INTEGER_FIELDS = (
     "nonce",
     "confirmations",
 )
+
+
+def redact_secret(value: object, secret: str) -> str:
+    text = str(value)
+    if secret:
+        for form in sorted({secret, quote(secret, safe=""), quote_plus(secret)}, key=len, reverse=True):
+            text = text.replace(form, "<redacted>")
+    return re.sub(r"(?i)(apikey(?:%3d|=))[^&\s]+", r"\1<redacted>", text)
+
+
+class SecretFormatter(logging.Formatter):
+    def __init__(self, secret: str, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self.secret = secret
+
+    def format(self, record: logging.LogRecord) -> str:
+        return redact_secret(super().format(record), self.secret)
 
 
 class AppError(RuntimeError):
@@ -173,8 +192,8 @@ class Settings:
             raise ValidationError("jitter must be a finite number in [0, 1]")
         if not 1 <= self.max_retries <= 20:
             raise ValidationError("max_retries must be in [1, 20]")
-        if self.requests_per_second > 30:
-            raise ValidationError("requests_per_second must be <= 30")
+        if self.requests_per_second > 30 or not math.isfinite(1.0 / self.requests_per_second):
+            raise ValidationError("requests_per_second must have a finite interval and be <= 30")
         if not 1 <= self.page_size <= 1000:
             raise ValidationError("page_size must be in [1, 1000]")
         if not 1 <= self.workers <= 32:
@@ -198,7 +217,8 @@ class TxStats:
 
     @property
     def net_flow(self) -> Decimal:
-        return self.total_received - self.total_sent - self.total_fees
+        with localcontext(ACCOUNTING_CONTEXT):
+            return self.total_received - self.total_sent - self.total_fees
 
 
 class StopController:
@@ -214,19 +234,21 @@ class StopController:
         self._signal_count += 1
         if self._signal_count > 1:
             raise KeyboardInterrupt
-        self.event.set()
-        LOG.warning("Interrupt received; cancelling pending work...")
+        # Do not acquire Event/logging locks from a signal handler. Workers
+        # observe this flag during their bounded cooperative waits.
 
     def raise_if_set(self) -> None:
-        if self.event.is_set():
+        if self._signal_count or self.event.is_set():
             raise KeyboardInterrupt
 
     def wait(self, seconds: float) -> None:
-        if seconds <= 0:
+        deadline = time.monotonic() + max(0.0, seconds)
+        while True:
             self.raise_if_set()
-            return
-        if self.event.wait(seconds):
-            raise KeyboardInterrupt
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return
+            self.event.wait(min(remaining, 0.25))
 
 
 class Pacer:
@@ -252,12 +274,9 @@ class Pacer:
     def penalize(self, retry_after: float | None = None) -> None:
         with self._lock:
             self._extra_delay = min(max(self._extra_delay * 1.75, 0.25), 5.0)
-            if retry_after is not None:
-                # A server-wide cooldown must apply to all worker threads.
-                cooldown = min(retry_after, 300.0)
-                self._next_allowed = max(
-                    self._next_allowed, time.monotonic() + cooldown
-                )
+            # Even without Retry-After, other workers must honor the cooldown.
+            cooldown = min(max(retry_after or 0.0, self._extra_delay), 300.0)
+            self._next_allowed = max(self._next_allowed, time.monotonic() + cooldown)
 
     def reward(self) -> None:
         with self._lock:
@@ -303,7 +322,7 @@ class EtherscanClient:
         session.mount("https://", adapter)
         session.headers.update(
             {
-                "User-Agent": "Etherscan-Wallet-Analyzer/8.1",
+                "User-Agent": "Etherscan-Wallet-Analyzer/8.2",
                 "Accept": "application/json",
             }
         )
@@ -337,7 +356,7 @@ class EtherscanClient:
                 except ValueError:
                     pass
 
-    def _sleep_backoff(self, attempt: int, retry_after: float | None = None) -> None:
+    def _backoff_delay(self, attempt: int, retry_after: float | None = None) -> float:
         if retry_after is None:
             base = min(
                 self.settings.backoff_base * (2**attempt),
@@ -351,6 +370,10 @@ class EtherscanClient:
         else:
             # Retry-After is authoritative, but cap pathological server values.
             delay = min(retry_after, max(self.settings.backoff_max, 300.0))
+        return delay
+
+    def _sleep_backoff(self, attempt: int, retry_after: float | None = None) -> None:
+        delay = self._backoff_delay(attempt, retry_after)
         LOG.debug("Retrying in %.2f seconds", delay)
         self.stop.wait(delay)
 
@@ -378,9 +401,11 @@ class EtherscanClient:
 
     @staticmethod
     def _is_no_records(result: Any, message: str) -> bool:
-        text = f"{message} {result}".lower()
-        markers = ("no transactions found", "no records found")
-        return any(marker in text for marker in markers)
+        markers = {"no transactions found", "no records found"}
+        # Do not convert contradictory or nonempty results into an empty page.
+        if isinstance(result, str):
+            return result.strip().lower() in markers
+        return result == [] and message.strip().lower() in markers
 
     @staticmethod
     def _is_rate_limit(result: Any, message: str) -> bool:
@@ -393,6 +418,14 @@ class EtherscanClient:
             "max rate limit reached",
         )
         return any(marker in text for marker in markers)
+
+    @staticmethod
+    def _is_quota_error(result: Any, message: str) -> bool:
+        text = f"{message} {result}".lower()
+        return any(marker in text for marker in (
+            "community free api limit", "daily limit", "daily quota",
+            "daily api limit", "monthly limit", "monthly quota",
+        ))
 
     @staticmethod
     def _is_temporary_api_error(result: Any, message: str) -> bool:
@@ -412,15 +445,7 @@ class EtherscanClient:
         return any(marker in text for marker in markers)
 
     def _redact(self, value: object) -> str:
-        text = str(value)
-        if self.api_key:
-            text = text.replace(self.api_key, "<redacted>")
-        text = re.sub(
-            r"(?i)(apikey(?:%3[dD]|=))[^&\s]+",
-            r"\1<redacted>",
-            text,
-        )
-        return text
+        return redact_secret(value, self.api_key)
 
     def request(
         self,
@@ -440,7 +465,11 @@ class EtherscanClient:
                     self.settings.base_url,
                     params=query,
                     timeout=(self.settings.connect_timeout, self.settings.read_timeout),
+                    allow_redirects=False,
                 )
+                self.stop.raise_if_set()
+                if 300 <= response.status_code < 400:
+                    raise APIError(f"Unexpected HTTP redirect ({response.status_code}); refusing to forward API credentials")
 
                 if response.status_code == 429:
                     raise RateLimitError("HTTP 429 Too Many Requests")
@@ -450,9 +479,8 @@ class EtherscanClient:
 
                 try:
                     data = response.json()
-                except ValueError as exc:
-                    preview = self._redact(response.text[:200].replace("\n", " "))
-                    raise RetryableAPIError(f"Invalid JSON response: {preview!r}") from exc
+                except ValueError:
+                    raise RetryableAPIError("Invalid JSON response") from None
 
                 if not isinstance(data, dict):
                     raise RetryableAPIError("Etherscan response is not a JSON object")
@@ -465,6 +493,8 @@ class EtherscanClient:
                         else rpc_error
                     )
                     rpc_code = rpc_error.get("code") if isinstance(rpc_error, dict) else None
+                    if self._is_quota_error(rpc_error, rpc_message):
+                        raise APIError(f"API quota exhausted: {rpc_message}")
                     if self._is_rate_limit(rpc_error, rpc_message):
                         raise RateLimitError(f"JSON-RPC error {rpc_code}: {rpc_message}")
                     if self._is_temporary_api_error(rpc_error, rpc_message):
@@ -480,6 +510,8 @@ class EtherscanClient:
                     if allow_no_records and self._is_no_records(result, message):
                         self.pacer.reward()
                         return {**data, "result": []}
+                    if self._is_quota_error(result, message):
+                        raise APIError(f"API quota exhausted: {self._redact(result or message)}")
                     if self._is_rate_limit(result, message):
                         raise RateLimitError(self._redact(result or message))
                     if self._is_temporary_api_error(result, message):
@@ -494,8 +526,9 @@ class EtherscanClient:
 
                 # Account-style API responses use status=1. Proxy/JSON-RPC-style
                 # responses may omit status entirely, so both forms are accepted.
-                if status not in {"", "1"}:
-                    raise APIError(f"Unexpected Etherscan status value: {status!r}")
+                allowed_statuses = {"", "1"} if params.get("module") == "proxy" else {"1"}
+                if status not in allowed_statuses:
+                    raise APIError(f"Unexpected Etherscan status value: {self._redact(status)!r}")
                 if "result" not in data:
                     raise APIError("Etherscan response is missing the result field")
 
@@ -507,7 +540,8 @@ class EtherscanClient:
             except RateLimitError as exc:
                 last_error = exc
                 retry_after = self._retry_after(response)
-                self.pacer.penalize(retry_after)
+                delay = self._backoff_delay(attempt, retry_after)
+                self.pacer.penalize(delay)
                 LOG.warning(
                     "Rate limited (attempt %d/%d): %s",
                     attempt + 1,
@@ -515,10 +549,11 @@ class EtherscanClient:
                     self._redact(exc),
                 )
                 if attempt + 1 < self.settings.max_retries:
-                    self._sleep_backoff(attempt, retry_after)
-            except (requests.Timeout, requests.ConnectionError, RetryableAPIError) as exc:
+                    self.stop.wait(delay)
+            except (requests.Timeout, requests.ConnectionError, requests.exceptions.ChunkedEncodingError,
+                    requests.exceptions.ContentDecodingError, RetryableAPIError) as exc:
                 last_error = exc
-                if isinstance(exc, (requests.Timeout, requests.ConnectionError)):
+                if isinstance(exc, requests.RequestException):
                     self._discard_thread_session()
                 LOG.warning(
                     "Temporary request failure (attempt %d/%d): %s",
@@ -529,7 +564,10 @@ class EtherscanClient:
                 if attempt + 1 < self.settings.max_retries:
                     self._sleep_backoff(attempt, self._retry_after(response))
             except requests.RequestException as exc:
-                raise APIError(f"Permanent HTTP failure: {self._redact(exc)}") from exc
+                raise APIError(f"Permanent HTTP failure: {self._redact(exc)}") from None
+            finally:
+                if response is not None:
+                    response.close()
 
         raise APIError(
             f"Request failed after {self.settings.max_retries} attempts: "
@@ -575,8 +613,10 @@ class EtherscanClient:
         if not isinstance(result, dict):
             raise APIError("Unexpected ETH price response")
         price = decimal_strict(result.get("ethusd"), "ethusd")
-        if price < 0:
-            raise APIError(f"ETH/USD price cannot be negative: {price}")
+        # Bound untrusted Decimal exponents/significands before multiplying or
+        # formatting, without truncating any realistic market price.
+        if price < 0 or price.adjusted() > 30 or price.as_tuple().exponent < -50:
+            raise APIError("ETH/USD price is outside the supported numeric range")
         return price
 
     def fetch_transaction_page(
@@ -623,12 +663,14 @@ class EtherscanClient:
         workers = min(self.settings.workers, page_count)
         terminal_page = page_count
         next_page = 1
+        first_pending = 1
         executor = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="etherscan")
         inflight: dict[Future[list[dict[str, Any]]], int] = {}
 
         def submit_available() -> None:
             nonlocal next_page
-            while len(inflight) < workers and next_page <= terminal_page:
+            while (len(inflight) < workers and next_page <= terminal_page
+                   and next_page < first_pending + workers):
                 page = next_page
                 next_page += 1
                 future = executor.submit(
@@ -661,6 +703,8 @@ class EtherscanClient:
                     if page > terminal_page and future.cancel():
                         inflight.pop(future)
 
+                while first_pending in pages:
+                    first_pending += 1
                 submit_available()
         except BaseException:
             for future in inflight:
@@ -684,7 +728,7 @@ class EtherscanClient:
         # Etherscan's `page` is relative to `offset`; `offset` must stay constant
         # across all pages. Shrinking only the final offset shifts page boundaries.
         page_size = min(self.settings.page_size, limit)
-        page_count = math.ceil(limit / page_size)
+        page_count = (limit + page_size - 1) // page_size
         pages, terminal_page = self._fetch_pages_bounded(
             address,
             page_count,
@@ -706,7 +750,8 @@ class EtherscanClient:
                 )
 
         for page in range(1, min(page_count, terminal_page) + 1):
-            batch = pages.get(page)
+            self.stop.raise_if_set()
+            batch = pages.pop(page, None)
             if batch is None:
                 raise APIError(f"Transaction page {page} was not fetched")
             if not batch:
@@ -714,7 +759,9 @@ class EtherscanClient:
 
             for raw_tx in batch:
                 tx = validate_transaction(raw_tx, page=page, end_block=end_block)
-                tx_hash = str(tx["hash"]).lower()
+                tx_hash = tx["hash"]
+                if transaction_direction(tx, address) == "other":
+                    raise APIError(f"Transaction {tx_hash} does not involve the requested address")
                 order_key = (
                     int(str(tx["blockNumber"])),
                     int(str(tx["transactionIndex"])),
@@ -825,10 +872,15 @@ def validate_transaction(
         "from",
     )
     normalized["to"] = validate_evm_address(
-        tx.get("to", ""),
+        require_field(tx, "to", tx_hash),
         "to",
         allow_empty=True,
     )
+    normalized["contractAddress"] = validate_evm_address(
+        tx.get("contractAddress", ""), "contractAddress", allow_empty=True,
+    )
+    if int(normalized["gasUsed"]) > int(normalized["gas"]):
+        raise APIError(f"gasUsed exceeds gas limit for {tx_hash}")
 
     is_error = str(require_field(tx, "isError", tx_hash)).strip()
     receipt = str(tx.get("txreceipt_status", "")).strip()
@@ -850,14 +902,16 @@ def validate_transaction(
 
 def wei_to_native_strict(value: Any, field: str) -> Decimal:
     wei = int_strict(value, field)
-    return Decimal(wei) / WEI_PER_COIN
+    with localcontext(ACCOUNTING_CONTEXT):
+        return Decimal(wei) / WEI_PER_COIN
 
 
 def format_decimal(value: Decimal, places: int = 8) -> str:
     if not 0 <= places <= 50:
         raise ValueError("places must be in [0, 50]")
-    quantum = Decimal(1).scaleb(-places)
-    return format(value.quantize(quantum, rounding=ROUND_DOWN), "f")
+    with localcontext(ACCOUNTING_CONTEXT):
+        quantum = Decimal(1).scaleb(-places)
+        return format(value.quantize(quantum, rounding=ROUND_DOWN), "f")
 
 
 def iso_utc_strict(timestamp: Any, field: str = "timeStamp") -> str:
@@ -893,12 +947,14 @@ def transaction_succeeded(tx: Mapping[str, Any]) -> bool:
 def transaction_fee_native(tx: Mapping[str, Any]) -> Decimal:
     gas_used = int_strict(tx.get("gasUsed"), "gasUsed")
     gas_price = int_strict(tx.get("gasPrice"), "gasPrice")
-    return (Decimal(gas_used) * Decimal(gas_price)) / WEI_PER_COIN
+    with localcontext(ACCOUNTING_CONTEXT):
+        return Decimal(gas_used * gas_price) / WEI_PER_COIN
 
 
 def transaction_direction(tx: Mapping[str, Any], address: str) -> str:
     tx_from = str(tx.get("from", "")).lower()
-    tx_to = str(tx.get("to", "")).lower()
+    address = address.lower()
+    tx_to = str(tx.get("to") or tx.get("contractAddress") or "").lower()
     if tx_from == address and tx_to == address:
         return "self"
     if tx_from == address:
@@ -909,30 +965,32 @@ def transaction_direction(tx: Mapping[str, Any], address: str) -> str:
 
 
 def calculate_stats(txs: Sequence[Mapping[str, Any]], address: str) -> TxStats:
-    address = address.lower()
-    received = sent = fees = Decimal(0)
+    received = sent = fees = 0  # Accumulate exact integer wei, independent of thread context.
     successful = failed = self_transfers = 0
 
     for tx in txs:
+        direction = transaction_direction(tx, address)
+        if direction == "other":
+            raise APIError(f"Transaction {tx.get('hash')} does not involve the requested address")
         succeeded = transaction_succeeded(tx)
         successful += int(succeeded)
         failed += int(not succeeded)
-        tx_from = str(tx.get("from", "")).lower()
-        tx_to = str(tx.get("to", "")).lower()
-        value = wei_to_native_strict(tx.get("value"), "value")
+        value = int_strict(tx.get("value"), "value")
 
-        if tx_from == address and tx_to == address:
+        if direction == "self":
             self_transfers += 1
-        elif succeeded and tx_to == address:
+        elif succeeded and direction == "in":
             received += value
-        elif succeeded and tx_from == address:
+        elif succeeded and direction == "out":
             sent += value
 
-        # Failed outbound transactions still consume gas.
-        if tx_from == address:
-            fees += transaction_fee_native(tx)
+        # Failed outbound transactions still consume execution gas.
+        if direction in {"out", "self"}:
+            fees += int_strict(tx.get("gasUsed"), "gasUsed") * int_strict(tx.get("gasPrice"), "gasPrice")
 
-    return TxStats(received, sent, fees, successful, failed, self_transfers)
+    with localcontext(ACCOUNTING_CONTEXT):
+        return TxStats(Decimal(received) / WEI_PER_COIN, Decimal(sent) / WEI_PER_COIN,
+                       Decimal(fees) / WEI_PER_COIN, successful, failed, self_transfers)
 
 
 def load_existing_candidate_hashes(
@@ -940,6 +998,7 @@ def load_existing_candidate_hashes(
     *,
     chain_id: str,
     candidate_hashes: set[str],
+    stop: StopController | None = None,
 ) -> set[str]:
     """Return only candidate hashes already present in CSV.
 
@@ -953,7 +1012,7 @@ def load_existing_candidate_hashes(
     found: set[str] = set()
     try:
         with path.open("r", encoding="utf-8-sig", newline="") as handle:
-            reader = csv.DictReader(handle)
+            reader = csv.DictReader(handle, strict=True)
             actual_fields = tuple(reader.fieldnames or ())
             if actual_fields != CSV_FIELDS:
                 raise AppError(
@@ -962,25 +1021,23 @@ def load_existing_candidate_hashes(
                     f"Expected columns: {', '.join(CSV_FIELDS)}"
                 )
 
-            if not candidate_hashes:
-                return set()
-
             for row_number, row in enumerate(reader, start=2):
+                if stop is not None and row_number % 1024 == 0:
+                    stop.raise_if_set()
                 row_chain_id = str(row.get("chain_id", "")).strip()
                 tx_hash = str(row.get("hash", "")).strip().lower()
                 if (
                     None in row
                     or any(value is None for value in row.values())
                     or not DECIMAL_INTEGER_RE.fullmatch(row_chain_id)
-                    or int(row_chain_id) <= 0
+                    or len(row_chain_id) > 78
+                    or not 0 < int(row_chain_id) <= MAX_EVM_INTEGER
                     or not TX_HASH_RE.fullmatch(tx_hash)
                 ):
                     raise AppError(f"Malformed CSV row {row_number} in {path}")
                 if int(row_chain_id) == int(chain_id) and tx_hash in candidate_hashes:
                     found.add(tx_hash)
-                    if found == candidate_hashes:
-                        break
-    except (OSError, csv.Error) as exc:
+    except (OSError, csv.Error, UnicodeError) as exc:
         raise AppError(f"Cannot read existing CSV {path}: {exc}") from exc
 
     return found
@@ -989,7 +1046,8 @@ def load_existing_candidate_hashes(
 def csv_safe_text(value: Any) -> str:
     """Prevent spreadsheet formula execution from untrusted API text."""
     text = str(value if value is not None else "").replace("\x00", "")
-    return "'" + text if text.lstrip().startswith(("=", "+", "-", "@")) else text
+    dangerous = ("=", "+", "-", "@", "＝", "＋", "－", "＠")
+    return "'" + text if text.startswith(("\t", "\r", "\n")) or text.lstrip().startswith(dangerous) else text
 
 
 def tx_to_csv_row(
@@ -1031,55 +1089,86 @@ def append_csv(
     *,
     address: str,
     settings: Settings,
+    stop: StopController | None = None,
 ) -> int:
+    """Atomically update a single-writer CSV; use a separate file per wallet."""
     path = path.expanduser().resolve()
 
-    # Validate and serialize everything before opening the output for writing.
+    # Validate and format every candidate before staging the output.
     # A malformed transaction cannot leave a half-exported CSV behind.
     candidate_rows: dict[str, dict[str, Any]] = {}
     for tx in txs:
+        if stop is not None:
+            stop.raise_if_set()
         if not isinstance(tx, Mapping):
             raise APIError(f"Cannot export non-object transaction: {type(tx).__name__}")
         validated = validate_transaction(tx, page=0, end_block=MAX_EVM_INTEGER)
         tx_hash = validated["hash"]
+        if transaction_direction(validated, address) == "other":
+            raise APIError(f"Cannot export unrelated transaction {tx_hash}")
         if tx_hash in candidate_rows:
             raise APIError(f"Duplicate transaction in export batch: {tx_hash}")
         candidate_rows[tx_hash] = tx_to_csv_row(
             validated, address=address, settings=settings
         )
 
+    temp_path: Path | None = None
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
+        initial = path.stat() if path.exists() else None
         existing_hashes = load_existing_candidate_hashes(
-            path,
-            chain_id=settings.chain_id,
-            candidate_hashes=set(candidate_rows),
+            path, chain_id=settings.chain_id, candidate_hashes=set(candidate_rows), stop=stop,
         )
-        rows_to_write = [
-            row for tx_hash, row in candidate_rows.items() if tx_hash not in existing_hashes
-        ]
-        needs_header = not path.exists() or path.stat().st_size == 0
+        rows_to_write = [row for tx_hash, row in candidate_rows.items() if tx_hash not in existing_hashes]
+        needs_header = initial is None or initial.st_size == 0
         if not needs_header and not rows_to_write:
             return 0
 
-        # An existing well-formed CSV may lack its optional final newline.
-        needs_separator = False
-        if not needs_header:
-            with path.open("rb") as handle:
-                handle.seek(-1, os.SEEK_END)
-                needs_separator = handle.read(1) not in (b"\n", b"\r")
-
-        with path.open("a", encoding="utf-8", newline="", buffering=1024 * 1024) as handle:
+        # Stage the complete file in the same directory; a failed export or
+        # interruption leaves the old CSV intact. Copy in bounded-size chunks.
+        with tempfile.NamedTemporaryFile(mode="wb", dir=path.parent,
+                                         prefix=f".{path.name}.", suffix=".tmp", delete=False) as handle:
+            temp_path = Path(handle.name)
+            if not needs_header:
+                with path.open("rb") as source:
+                    last_byte = b""
+                    while chunk := source.read(1024 * 1024):
+                        if stop is not None:
+                            stop.raise_if_set()
+                        handle.write(chunk)
+                        last_byte = chunk[-1:]
+                    if last_byte not in (b"\n", b"\r"):
+                        handle.write(b"\n")
+        with temp_path.open("a", encoding="utf-8", newline="") as handle:
             writer = csv.DictWriter(handle, fieldnames=CSV_FIELDS, extrasaction="raise")
             if needs_header:
                 writer.writeheader()
-            elif needs_separator:
-                handle.write("\n")
-            writer.writerows(rows_to_write)
+            for row in rows_to_write:
+                if stop is not None:
+                    stop.raise_if_set()
+                writer.writerow(row)
             handle.flush()
             os.fsync(handle.fileno())
+        if initial is not None:
+            os.chmod(temp_path, stat.S_IMODE(initial.st_mode))
+        if stop is not None:
+            stop.raise_if_set()
+        # Detect modifications during staging. This is not a multi-writer lock.
+        current = path.stat() if path.exists() else None
+        def signature(info: os.stat_result | None) -> tuple[int, ...] | None:
+            return None if info is None else (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+        if signature(current) != signature(initial):
+            raise AppError(f"CSV changed during export: {path}; retry with a single writer")
+        os.replace(temp_path, path)
+        temp_path = None
     except (OSError, csv.Error, UnicodeError) as exc:
         raise AppError(f"Cannot update CSV {path}: {exc}") from exc
+    finally:
+        if temp_path is not None:
+            try:
+                temp_path.unlink(missing_ok=True)
+            except OSError:
+                LOG.warning("Could not remove staged CSV %s", temp_path)
 
     return len(rows_to_write)
 
@@ -1132,14 +1221,16 @@ def summary_dict(
         "requested_transactions": requested_count,
         "transaction_limit_reached": len(txs) >= requested_count,
         "transaction_range": _transaction_range(txs),
-        "stats_scope": "sampled normal transactions only; excludes internal/token transfers",
+        "stats_scope": "sampled normal transactions only; excludes internal/token transfers and other balance changes",
+        "fee_scope": "gasUsed * gasPrice only; excludes separately charged L1/blob fees",
         "stats": stats_dict,
         "elapsed_seconds": round(elapsed, 3),
     }
     if price_usd is not None:
         result["price_usd"] = str(price_usd)
         result["price_scope"] = "current ETH/USD price, not historical at snapshot_block"
-        result["balance_usd"] = str(balance * price_usd)
+        with localcontext(ACCOUNTING_CONTEXT):
+            result["balance_usd"] = str(balance * price_usd)
     return result
 
 
@@ -1189,7 +1280,7 @@ def print_summary(summary: Mapping[str, Any]) -> None:
         symbol,
     )
     LOG.info(
-        "Network fees        : %s %s",
+        "Execution gas fees  : %s %s",
         format_decimal(Decimal(stats["total_fees"])),
         symbol,
     )
@@ -1286,12 +1377,14 @@ def run(args: argparse.Namespace, stop: StopController) -> None:
 
         txs = client.get_transactions(address, args.count, snapshot_block)
 
+    stop.raise_if_set()
     stats = calculate_stats(txs, address)
+    stop.raise_if_set()
 
     # Complete requested persistence before reporting success on stdout.
     if args.csv:
         path = Path(args.csv)
-        written = append_csv(path, txs, address=address, settings=settings)
+        written = append_csv(path, txs, address=address, settings=settings, stop=stop)
         LOG.info(
             "CSV updated: +%d new rows -> %s",
             written,
@@ -1313,6 +1406,7 @@ def run(args: argparse.Namespace, stop: StopController) -> None:
         latest_block=latest_block,
     )
 
+    stop.raise_if_set()
     if args.json:
         print(json.dumps(summary, ensure_ascii=False, indent=2))
     else:
@@ -1371,7 +1465,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--chain-id",
-        type=bounded_int(1),
+        type=bounded_int(1, MAX_EVM_INTEGER),
         default=1,
         help="EVM chain ID",
     )
@@ -1388,7 +1482,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--end-block",
-        type=bounded_int(0),
+        type=bounded_int(0, MAX_EVM_INTEGER),
         help="fixed snapshot block; latest by default",
     )
     parser.add_argument(
@@ -1399,7 +1493,7 @@ def build_parser() -> argparse.ArgumentParser:
             f"older than the recent {RECENT_BALANCE_BLOCK_WINDOW}-block window"
         ),
     )
-    parser.add_argument("--csv", metavar="PATH", help="append new transactions to CSV")
+    parser.add_argument("--csv", metavar="PATH", help="append new transactions to CSV (one wallet per file; single writer)")
     parser.add_argument(
         "--json",
         action="store_true",
@@ -1485,6 +1579,15 @@ def main() -> int:
         format="%(asctime)s | %(levelname)-8s | %(message)s",
         datefmt="%H:%M:%S",
     )
+
+    # urllib3 logs full request paths, including query-string API keys, at DEBUG.
+    # Redact all CLI log output, including chained exception tracebacks.
+    key = (args.api_key or os.getenv("ETHERSCAN_API_KEY", "")).strip()
+    for handler in logging.getLogger().handlers:
+        handler.setFormatter(SecretFormatter(
+            key, "%(asctime)s | %(levelname)-8s | %(message)s", datefmt="%H:%M:%S",
+        ))
+    logging.getLogger("urllib3").setLevel(logging.WARNING)
 
     if args.backoff_base > args.backoff_max:
         parser.error("--backoff-base cannot exceed --backoff-max")
