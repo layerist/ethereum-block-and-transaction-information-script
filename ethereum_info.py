@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 """
-Etherscan Wallet Analyzer v8.2
+Etherscan Wallet Analyzer v8.3
 
 A defensive, snapshot-aware analyzer for EVM normal transactions through
 Etherscan API V2.
 
 Highlights:
 - strict validation of API payloads before accounting or CSV export
-- snapshot-stable transaction pagination with cross-page ordering checks
+- fixed-block transaction pagination with cross-page ordering checks (not reorg-proof)
 - bounded parallel page fetching and global request pacing
 - adaptive retry/backoff with Retry-After support and API-key redaction
 - thread-local HTTP sessions recreated after transport failures
@@ -224,9 +224,10 @@ class TxStats:
 class StopController:
     """Cooperative cancellation shared by request and worker threads."""
 
-    def __init__(self) -> None:
+    def __init__(self, parent: StopController | None = None) -> None:
         self.event = threading.Event()
         self._signal_count = 0
+        self._parent = parent
 
     def request_stop(self, *_: object) -> None:
         # Python invokes signal handlers on the main thread. Avoid acquiring a
@@ -238,6 +239,8 @@ class StopController:
         # observe this flag during their bounded cooperative waits.
 
     def raise_if_set(self) -> None:
+        if self._parent is not None:
+            self._parent.raise_if_set()
         if self._signal_count or self.event.is_set():
             raise KeyboardInterrupt
 
@@ -275,8 +278,13 @@ class Pacer:
         with self._lock:
             self._extra_delay = min(max(self._extra_delay * 1.75, 0.25), 5.0)
             # Even without Retry-After, other workers must honor the cooldown.
-            cooldown = min(max(retry_after or 0.0, self._extra_delay), 300.0)
+            cooldown = max(retry_after or 0.0, self._extra_delay)
             self._next_allowed = max(self._next_allowed, time.monotonic() + cooldown)
+
+    def defer(self, seconds: float) -> None:
+        """Apply an explicit server cooldown to every worker."""
+        with self._lock:
+            self._next_allowed = max(self._next_allowed, time.monotonic() + seconds)
 
     def reward(self) -> None:
         with self._lock:
@@ -300,6 +308,7 @@ class EtherscanClient:
         self._local = threading.local()
         self._sessions: list[requests.Session] = []
         self._sessions_lock = threading.Lock()
+        self._closed = False
 
     def __enter__(self) -> "EtherscanClient":
         return self
@@ -308,6 +317,8 @@ class EtherscanClient:
         self.close()
 
     def _session(self) -> requests.Session:
+        if self._closed:
+            raise AppError("Etherscan client is closed")
         session = getattr(self._local, "session", None)
         if session is not None:
             return session
@@ -322,18 +333,23 @@ class EtherscanClient:
         session.mount("https://", adapter)
         session.headers.update(
             {
-                "User-Agent": "Etherscan-Wallet-Analyzer/8.2",
+                "User-Agent": "Etherscan-Wallet-Analyzer/8.3",
                 "Accept": "application/json",
             }
         )
-        self._local.session = session
         with self._sessions_lock:
+            if self._closed:
+                session.close()
+                raise AppError("Etherscan client is closed")
             self._sessions.append(session)
+        self._local.session = session
         return session
 
     def close(self) -> None:
         with self._sessions_lock:
+            self._closed = True
             sessions, self._sessions = self._sessions, []
+        self._local.session = None
         for session in sessions:
             try:
                 session.close()
@@ -371,11 +387,6 @@ class EtherscanClient:
             # Retry-After is authoritative, but cap pathological server values.
             delay = min(retry_after, max(self.settings.backoff_max, 300.0))
         return delay
-
-    def _sleep_backoff(self, attempt: int, retry_after: float | None = None) -> None:
-        delay = self._backoff_delay(attempt, retry_after)
-        LOG.debug("Retrying in %.2f seconds", delay)
-        self.stop.wait(delay)
 
     @staticmethod
     def _retry_after(response: requests.Response | None) -> float | None:
@@ -455,19 +466,22 @@ class EtherscanClient:
     ) -> dict[str, Any]:
         query = {**params, "chainid": self.settings.chain_id, "apikey": self.api_key}
         last_error: BaseException | None = None
+        stop = getattr(self._local, "batch_stop", self.stop)
 
         for attempt in range(self.settings.max_retries):
-            self.stop.raise_if_set()
+            stop.raise_if_set()
             response: requests.Response | None = None
+            delay = 0.0
             try:
-                self.pacer.acquire(self.stop)
+                self.pacer.acquire(stop)
+                stop.raise_if_set()
                 response = self._session().get(
                     self.settings.base_url,
                     params=query,
                     timeout=(self.settings.connect_timeout, self.settings.read_timeout),
                     allow_redirects=False,
                 )
-                self.stop.raise_if_set()
+                stop.raise_if_set()
                 if 300 <= response.status_code < 400:
                     raise APIError(f"Unexpected HTTP redirect ({response.status_code}); refusing to forward API credentials")
 
@@ -478,7 +492,7 @@ class EtherscanClient:
                 response.raise_for_status()
 
                 try:
-                    data = response.json()
+                    data = response.json(parse_float=Decimal)
                 except ValueError:
                     raise RetryableAPIError("Invalid JSON response") from None
 
@@ -492,7 +506,7 @@ class EtherscanClient:
                         if isinstance(rpc_error, dict)
                         else rpc_error
                     )
-                    rpc_code = rpc_error.get("code") if isinstance(rpc_error, dict) else None
+                    rpc_code = self._redact(rpc_error.get("code")) if isinstance(rpc_error, dict) else None
                     if self._is_quota_error(rpc_error, rpc_message):
                         raise APIError(f"API quota exhausted: {rpc_message}")
                     if self._is_rate_limit(rpc_error, rpc_message):
@@ -502,7 +516,7 @@ class EtherscanClient:
                     raise APIError(f"JSON-RPC error {rpc_code}: {rpc_message}")
 
                 status_raw = data.get("status")
-                status = "" if status_raw is None else str(status_raw)
+                status = "" if "status" not in data else str(status_raw)
                 message = str(data.get("message", ""))
                 result = data.get("result")
 
@@ -548,26 +562,32 @@ class EtherscanClient:
                     self.settings.max_retries,
                     self._redact(exc),
                 )
-                if attempt + 1 < self.settings.max_retries:
-                    self.stop.wait(delay)
             except (requests.Timeout, requests.ConnectionError, requests.exceptions.ChunkedEncodingError,
                     requests.exceptions.ContentDecodingError, RetryableAPIError) as exc:
                 last_error = exc
+                if isinstance(exc, requests.exceptions.SSLError) and "CERTIFICATE_VERIFY_FAILED" in str(exc).upper():
+                    raise APIError(f"TLS certificate verification failed: {self._redact(exc)}") from None
                 if isinstance(exc, requests.RequestException):
                     self._discard_thread_session()
+                retry_after = self._retry_after(response)
+                delay = self._backoff_delay(attempt, retry_after)
+                if retry_after is not None:
+                    self.pacer.defer(delay)
                 LOG.warning(
                     "Temporary request failure (attempt %d/%d): %s",
                     attempt + 1,
                     self.settings.max_retries,
                     self._redact(exc),
                 )
-                if attempt + 1 < self.settings.max_retries:
-                    self._sleep_backoff(attempt, self._retry_after(response))
             except requests.RequestException as exc:
                 raise APIError(f"Permanent HTTP failure: {self._redact(exc)}") from None
             finally:
                 if response is not None:
                     response.close()
+
+            if attempt + 1 < self.settings.max_retries:
+                LOG.debug("Retrying in %.2f seconds", delay)
+                stop.wait(delay)
 
         raise APIError(
             f"Request failed after {self.settings.max_retries} attempts: "
@@ -582,7 +602,7 @@ class EtherscanClient:
             or not HEX_QUANTITY_RE.fullmatch(result)
             or len(result) > 66
         ):
-            raise APIError(f"Unexpected latest block response: {result!r}")
+            raise APIError(f"Unexpected latest block response: {self._redact(repr(result))}")
         return int(result, 16)
 
     def get_balance(self, address: str, tag: str = "latest") -> Decimal:
@@ -659,7 +679,11 @@ class EtherscanClient:
     ) -> tuple[dict[int, list[dict[str, Any]]], int]:
         """Fetch at most `workers` pages concurrently without pre-queuing all pages."""
 
+        if page_count <= 0:
+            return {}, 0
         pages: dict[int, list[dict[str, Any]]] = {}
+        failures: dict[int, APIError] = {}
+        batch_stop = StopController(parent=self.stop)
         workers = min(self.settings.workers, page_count)
         terminal_page = page_count
         next_page = 1
@@ -667,19 +691,21 @@ class EtherscanClient:
         executor = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="etherscan")
         inflight: dict[Future[list[dict[str, Any]]], int] = {}
 
+        def fetch_page(page: int) -> list[dict[str, Any]]:
+            self._local.batch_stop = batch_stop
+            try:
+                return self.fetch_transaction_page(address, page, page_size, end_block)
+            finally:
+                del self._local.batch_stop
+
         def submit_available() -> None:
             nonlocal next_page
             while (len(inflight) < workers and next_page <= terminal_page
-                   and next_page < first_pending + workers):
+                   and next_page < first_pending + workers
+                   and (not failures or next_page < min(failures))):
                 page = next_page
                 next_page += 1
-                future = executor.submit(
-                    self.fetch_transaction_page,
-                    address,
-                    page,
-                    page_size,
-                    end_block,
-                )
+                future = executor.submit(fetch_page, page)
                 inflight[future] = page
 
         try:
@@ -690,9 +716,13 @@ class EtherscanClient:
                 if not done:
                     continue
 
-                for future in done:
+                for future in sorted(done, key=inflight.__getitem__):
                     page = inflight.pop(future)
-                    batch = future.result()
+                    try:
+                        batch = future.result()
+                    except APIError as exc:
+                        failures[page] = exc
+                        continue
                     pages[page] = batch
                     LOG.debug("Fetched page %d: %d transactions", page, len(batch))
                     if len(batch) < page_size:
@@ -705,8 +735,11 @@ class EtherscanClient:
 
                 while first_pending in pages:
                     first_pending += 1
+                if first_pending <= terminal_page and first_pending in failures:
+                    raise failures[first_pending]
                 submit_available()
         except BaseException:
+            batch_stop.event.set()
             for future in inflight:
                 future.cancel()
             executor.shutdown(wait=True, cancel_futures=True)
@@ -714,6 +747,11 @@ class EtherscanClient:
         else:
             executor.shutdown(wait=True)
 
+        for page, exc in sorted(failures.items()):
+            if page <= terminal_page:
+                raise exc
+            LOG.debug("Ignoring failed speculative page %d beyond short page %d: %s",
+                      page, terminal_page, self._redact(exc))
         return pages, terminal_page
 
     def get_transactions(
@@ -758,6 +796,7 @@ class EtherscanClient:
                 break
 
             for raw_tx in batch:
+                self.stop.raise_if_set()
                 tx = validate_transaction(raw_tx, page=page, end_block=end_block)
                 tx_hash = tx["hash"]
                 if transaction_direction(tx, address) == "other":
@@ -781,9 +820,8 @@ class EtherscanClient:
                     )
 
                 seen.add(tx_hash)
-                ordered.append(tx)
-                if len(ordered) >= limit:
-                    return ordered
+                if len(ordered) < limit:
+                    ordered.append(tx)
 
             if len(batch) < page_size:
                 break
@@ -804,20 +842,22 @@ def decimal_strict(value: Any, field: str) -> Decimal:
 
 
 def int_strict(value: Any, field: str, *, minimum: int = 0) -> int:
-    if value is None or isinstance(value, bool):
-        raise APIError(f"Invalid integer value for {field}: {value!r}")
-    text = str(value).strip()
-    if not DECIMAL_INTEGER_RE.fullmatch(text):
-        raise APIError(f"Invalid decimal integer value for {field}: {value!r}")
-    # EVM integer quantities are uint256 at most. Bounding the input also
-    # avoids Python's enormous-integer parsing limit on malformed API data.
-    if len(text) > 78:
-        raise APIError(f"{field} exceeds the EVM uint256 range")
-    number = int(text)
+    if isinstance(value, int) and not isinstance(value, bool):
+        number = value
+    elif isinstance(value, str):
+        text = value.strip()
+        # Bound before conversion to avoid Python's enormous-integer limit.
+        if len(text) > 78:
+            raise APIError(f"{field} exceeds the EVM uint256 range")
+        if not DECIMAL_INTEGER_RE.fullmatch(text):
+            raise APIError(f"Invalid decimal integer value for {field}: {value!r}")
+        number = int(text)
+    else:
+        raise APIError(f"Invalid integer type for {field}: {type(value).__name__}")
     if number > MAX_EVM_INTEGER:
         raise APIError(f"{field} exceeds the EVM uint256 range")
     if number < minimum:
-        raise APIError(f"{field} must be >= {minimum}: {value!r}")
+        raise APIError(f"{field} must be >= {minimum}")
     return number
 
 
@@ -888,6 +928,8 @@ def validate_transaction(
         raise APIError(f"Invalid isError for {tx_hash}: {is_error!r}")
     if receipt not in {"", "0", "1"}:
         raise APIError(f"Invalid txreceipt_status for {tx_hash}: {receipt!r}")
+    if receipt and (is_error == "1") != (receipt == "0"):
+        raise APIError(f"Conflicting execution status fields for {tx_hash}")
     normalized["isError"] = is_error
     normalized["txreceipt_status"] = receipt
 
@@ -895,7 +937,10 @@ def validate_transaction(
     if method_id and not METHOD_ID_RE.fullmatch(method_id):
         raise APIError(f"Invalid methodId for {tx_hash}: {method_id!r}")
     normalized["methodId"] = method_id
-    normalized["functionName"] = str(tx.get("functionName") or "")
+    function_name = tx.get("functionName")
+    if function_name is not None and not isinstance(function_name, str):
+        raise APIError(f"Invalid functionName type for {tx_hash}")
+    normalized["functionName"] = function_name or ""
 
     return normalized
 
@@ -964,11 +1009,15 @@ def transaction_direction(tx: Mapping[str, Any], address: str) -> str:
     return "other"
 
 
-def calculate_stats(txs: Sequence[Mapping[str, Any]], address: str) -> TxStats:
+def calculate_stats(
+    txs: Sequence[Mapping[str, Any]], address: str, *, stop: StopController | None = None,
+) -> TxStats:
     received = sent = fees = 0  # Accumulate exact integer wei, independent of thread context.
     successful = failed = self_transfers = 0
 
     for tx in txs:
+        if stop is not None:
+            stop.raise_if_set()
         direction = transaction_direction(tx, address)
         if direction == "other":
             raise APIError(f"Transaction {tx.get('hash')} does not involve the requested address")
@@ -1047,7 +1096,9 @@ def csv_safe_text(value: Any) -> str:
     """Prevent spreadsheet formula execution from untrusted API text."""
     text = str(value if value is not None else "").replace("\x00", "")
     dangerous = ("=", "+", "-", "@", "＝", "＋", "－", "＠")
-    return "'" + text if text.startswith(("\t", "\r", "\n")) or text.lstrip().startswith(dangerous) else text
+    # Some spreadsheet importers ignore leading control characters or BOMs.
+    stripped = text.lstrip("\ufeff" + "".join(chr(n) for n in range(1, 33))).lstrip()
+    return "'" + text if text.startswith(("\t", "\r", "\n")) or stripped.startswith(dangerous) else text
 
 
 def tx_to_csv_row(
@@ -1083,6 +1134,17 @@ def tx_to_csv_row(
     }
 
 
+def file_signature(info: os.stat_result | None) -> tuple[int, ...] | None:
+    return None if info is None else (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
+def stat_if_exists(path: Path) -> os.stat_result | None:
+    try:
+        return path.stat()
+    except FileNotFoundError:
+        return None
+
+
 def append_csv(
     path: Path,
     txs: Iterable[Mapping[str, Any]],
@@ -1092,7 +1154,10 @@ def append_csv(
     stop: StopController | None = None,
 ) -> int:
     """Atomically update a single-writer CSV; use a separate file per wallet."""
-    path = path.expanduser().resolve()
+    try:
+        path = path.expanduser().resolve()
+    except (OSError, RuntimeError) as exc:
+        raise AppError(f"Cannot resolve CSV path {path}: {exc}") from exc
 
     # Validate and format every candidate before staging the output.
     # A malformed transaction cannot leave a half-exported CSV behind.
@@ -1115,12 +1180,18 @@ def append_csv(
     temp_path: Path | None = None
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        initial = path.stat() if path.exists() else None
+        initial = stat_if_exists(path)
+        if initial is not None and not stat.S_ISREG(initial.st_mode):
+            raise AppError(f"CSV path is not a regular file: {path}")
         existing_hashes = load_existing_candidate_hashes(
             path, chain_id=settings.chain_id, candidate_hashes=set(candidate_rows), stop=stop,
         )
         rows_to_write = [row for tx_hash, row in candidate_rows.items() if tx_hash not in existing_hashes]
         needs_header = initial is None or initial.st_size == 0
+        if stop is not None:
+            stop.raise_if_set()
+        if file_signature(stat_if_exists(path)) != file_signature(initial):
+            raise AppError(f"CSV changed during export: {path}; retry with a single writer")
         if not needs_header and not rows_to_write:
             return 0
 
@@ -1154,10 +1225,8 @@ def append_csv(
         if stop is not None:
             stop.raise_if_set()
         # Detect modifications during staging. This is not a multi-writer lock.
-        current = path.stat() if path.exists() else None
-        def signature(info: os.stat_result | None) -> tuple[int, ...] | None:
-            return None if info is None else (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
-        if signature(current) != signature(initial):
+        current = stat_if_exists(path)
+        if file_signature(current) != file_signature(initial):
             raise AppError(f"CSV changed during export: {path}; retry with a single writer")
         os.replace(temp_path, path)
         temp_path = None
@@ -1289,6 +1358,8 @@ def print_summary(summary: Mapping[str, Any]) -> None:
         format_decimal(Decimal(stats["net_flow"])),
         symbol,
     )
+    LOG.info("Flow scope          : %s", summary["stats_scope"])
+    LOG.info("Fee scope           : %s", summary["fee_scope"])
     LOG.info("Execution time      : %.2fs", summary["elapsed_seconds"])
     LOG.info("-" * 72)
 
@@ -1378,7 +1449,7 @@ def run(args: argparse.Namespace, stop: StopController) -> None:
         txs = client.get_transactions(address, args.count, snapshot_block)
 
     stop.raise_if_set()
-    stats = calculate_stats(txs, address)
+    stats = calculate_stats(txs, address, stop=stop)
     stop.raise_if_set()
 
     # Complete requested persistence before reporting success on stdout.
@@ -1408,7 +1479,7 @@ def run(args: argparse.Namespace, stop: StopController) -> None:
 
     stop.raise_if_set()
     if args.json:
-        print(json.dumps(summary, ensure_ascii=False, indent=2))
+        print(json.dumps(summary, ensure_ascii=False, indent=2), flush=True)
     else:
         print_summary(summary)
 
@@ -1608,6 +1679,15 @@ def main() -> int:
         return 2
     except AppError as exc:
         LOG.error("Fatal error: %s", exc)
+        return 1
+    except BrokenPipeError:
+        # Avoid a secondary flush failure and traceback during interpreter exit.
+        try:
+            import sys
+            with open(os.devnull, "w") as sink:
+                os.dup2(sink.fileno(), sys.stdout.fileno())
+        except (OSError, AttributeError, ValueError):
+            pass
         return 1
     except Exception:
         LOG.exception("Unexpected fatal error")
